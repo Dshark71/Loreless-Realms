@@ -8,7 +8,22 @@ DATA=ROOT/'private-campaigns'
 DATA.mkdir(exist_ok=True)
 LOCK=threading.Lock()
 MODEL=os.getenv('LORELESS_MODEL','qwen3:8b')
-TOKEN=os.getenv('LORELESS_TOKEN') or secrets.token_urlsafe(24)
+TOKEN_FILE=DATA/'host-token.txt'
+def host_token():
+    # Persist a strong code; an explicit environment override is intentional.
+    override=os.getenv('LORELESS_TOKEN')
+    if override:
+        if len(override)<16 or not override.isascii() or not override.isalnum() and any(c.isspace() for c in override):
+            raise SystemExit('Choose an ASCII access code of at least 16 characters without spaces.')
+        return override
+    if TOKEN_FILE.exists():
+        value=TOKEN_FILE.read_text(encoding='ascii').strip()
+        if len(value)>=24: return value
+        raise SystemExit('Invalid saved token; rename host-token.txt to rotate it.')
+    value=secrets.token_hex(16)
+    with TOKEN_FILE.open('x',encoding='ascii') as out: out.write(value)
+    return value
+TOKEN=host_token()
 def save(s):
     p=DATA/(s['id']+'.json')
     tmp=p.with_suffix('.tmp')
@@ -36,14 +51,24 @@ class Handler(BaseHTTPRequestHandler):
         b=json.dumps(obj,ensure_ascii=False).encode()
         self.send_response(status); self.send_header('Content-Type','application/json'); self.send_header('Content-Length',str(len(b))); self.send_header('Cache-Control','no-store'); self.end_headers(); self.wfile.write(b)
     def allowed(self):
-        if not secrets.compare_digest(self.headers.get('Authorization',''),'Bearer '+TOKEN):
+        if not secrets.compare_digest(self.headers.get('Authorization','').encode('utf-8'),('Bearer '+TOKEN).encode('utf-8')):
             self.reply(401,{'error':'Host access code required'}); return False
         return True
     def do_GET(self):
         if self.path=='/api/health':
-            if self.allowed(): self.reply(200,{'model':MODEL,'version':'0.2','mode':'shared-party'})
+            if self.allowed(): self.reply(200,{'model':MODEL,'version':'0.3','mode':'shared-party'})
             return
-        if self.path.startswith('/api/campaign/'):
+        if self.path=='/api/campaigns':
+            if not self.allowed(): return
+            entries=[]
+            for p in DATA.glob('*.json'):
+                try:
+                    s=load(p.stem)
+                    entries.append({'id':s['id'],'title':s['title'],'turn':s['turn'],'players':[x['name'] for x in s['players']],'updated':p.stat().st_mtime})
+                except (OSError,ValueError,KeyError,TypeError): continue
+            self.reply(200,sorted(entries,key=lambda x:x['updated'],reverse=True))
+            return
+        if self.path.startswith('/api/campaign/'): 
             if not self.allowed(): return
             try: self.reply(200,load(self.path.split('/')[-1]))
             except (ValueError,FileNotFoundError): self.reply(404,{'error':'Campaign not found'})
@@ -99,8 +124,12 @@ class Handler(BaseHTTPRequestHandler):
             finally: LOCK.release()
         except (ValueError,KeyError,TypeError,AttributeError,FileNotFoundError) as e: self.reply(400,{'error':str(e)})
 if __name__=='__main__':
-    print('Loreless Realms v0.2 — local AI test')
+    print('Loreless Realms v0.3 — private AI host')
     print('Open http://127.0.0.1:8765')
     print('Host access code: '+TOKEN)
     print('Keep this window open. Do not expose port 8765 or Ollama to the public internet.')
-    ThreadingHTTPServer(('127.0.0.1',8765),Handler).serve_forever()
+    try:
+        with ThreadingHTTPServer(('127.0.0.1',8765),Handler) as server:
+            server.serve_forever()
+    except KeyboardInterrupt:
+        print('Server stopped. Saved campaigns remain on disk.')
