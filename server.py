@@ -152,7 +152,7 @@ class Handler(BaseHTTPRequestHandler):
         return True
     def do_GET(self):
         if self.path=='/api/health':
-            if self.allowed(): self.reply(200,{'model':MODEL,'version':'0.5','mode':'private-multiplayer'})
+            if self.allowed(): self.reply(200,{'model':MODEL,'version':'0.5.1','mode':'private-multiplayer'})
             return
         if self.path=='/api/campaigns':
             if not self.allowed(): return
@@ -338,7 +338,7 @@ class Handler(BaseHTTPRequestHandler):
             finally: LOCK.release()
         except (ValueError,KeyError,TypeError,AttributeError,FileNotFoundError) as e: self.reply(400,{'error':str(e)})
 if __name__=='__main__':
-    print('Loreless Realms v0.5 — advanced character creation')
+    print('Loreless Realms v0.5.1 — random characters and interactive dice')
     print('Open http://127.0.0.1:8765')
     print('Host access code: '+TOKEN)
     print('Keep this window open. Do not expose port 8765 or Ollama to the public internet.')
