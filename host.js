@@ -6,15 +6,15 @@ const status=t=>{$('status').textContent=t};
 async function api(path,body){const r=await fetch(path,{method:body===undefined?'GET':'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},...(body===undefined?{}:{body:JSON.stringify(body)})});if(!r.ok){let e;try{e=await r.json()}catch{}if(r.status===401){storage.remove(KEY);token='';state=null;$('setup').hidden=true;$('game').hidden=true;$('lobby').hidden=true;$('forget').hidden=true;$('token').value='';}throw Error(r.status===401?'Access code rejected. Enter the current host code.':e?.error||'HTTP '+r.status)}return r}
 async function json(path,body){return (await api(path,body)).json()}
 function render(){if(state.phase==='lobby'){renderLobby();return}$('lobby').hidden=true;editorKey='';dirty=false;const previous=$('actor').value;$('setup').hidden=true;$('game').hidden=false;$('name').textContent=state.title;$('meta').textContent='Turn '+state.turn+' · '+settingsSummary(state.settings)+' · Campaign ID: '+state.id;$('log').textContent=state.log.map(e=>e.speaker+': '+e.text).join('\n\n');$('actor').replaceChildren(...state.players.flatMap((p,i)=>state.mine.includes(i)?[new Option(p.name,i)]:[]));if(state.mine.includes(Number(previous))&&previous!=='')$('actor').value=previous;$('party').textContent=state.players.map(p=>p.name+' · Level '+p.level+' · HP '+p.hp+'/'+p.max_hp+' · Energy '+p.energy+'/'+p.max_energy+' · XP '+p.xp+' · '+p.gold+' GP\n'+Object.entries(p.attributes).map(([k,v])=>k.slice(0,3).toUpperCase()+' '+v).join(' · ')+'\nSkills: '+(p.skills.join(', ')||'None')+'\n'+p.inventory.join(', ')).join('\n\n');$('resume').value=state.id;if($('remember').checked)storage.set(LAST,state.id);
-const claims=$('claims');claims.replaceChildren();state.players.forEach((p,i)=>{const b=document.createElement('button');const mine=state.mine.includes(i),taken=state.claimed.includes(i);b.textContent=p.name+' — '+(mine?'Yours (release)':taken?'Claimed':'Claim character');b.disabled=taken&&!mine;b.onclick=()=>task(async()=>{state=await json('/api/claim',{id:state.id,player:i,release:mine});render();status('Character selection saved')});claims.append(b)});$('chat').textContent=state.chat.map(m=>m.speaker+': '+m.text).join('\n');renderChecks();renderMechanics();}
-function menu(){$('setup').hidden=false;$('game').hidden=true;$('lobby').hidden=true;editorKey='';dirty=false;settingsKey='';settingsDirty=false}
+const claims=$('claims');claims.replaceChildren();state.players.forEach((p,i)=>{const b=document.createElement('button');const mine=state.mine.includes(i),taken=state.claimed.includes(i);b.textContent=p.name+' — '+(mine?'Yours (release)':taken?'Claimed':'Claim character');b.disabled=taken&&!mine;b.onclick=()=>task(async()=>{state=await json('/api/claim',{id:state.id,player:i,release:mine});render();status('Character selection saved')});claims.append(b)});$('chat').textContent=state.chat.map(m=>m.speaker+': '+m.text).join('\n');renderChecks();renderMechanics();renderNarration();renderArt();}
+function menu(){stopSpeech();$('setup').hidden=false;$('game').hidden=true;$('lobby').hidden=true;editorKey='';dirty=false;settingsKey='';settingsDirty=false}
 async function listCampaigns(){const entries=await json('/api/campaigns');const box=$('saved');box.replaceChildren();if(!entries.length){box.textContent='No saved adventures yet.';return}for(const e of entries){const b=document.createElement('button');b.textContent=e.title+' · '+(e.phase==='lobby'?'Open lobby':'Turn '+e.turn)+' · '+e.players.join(', ');b.onclick=()=>task(async()=>{state=await json('/api/campaign/'+encodeURIComponent(e.id));$('live').textContent='';render();status('Campaign loaded')});box.append(b)}}
 async function connect(resume=false){
 if(!resume){const code=$('token').value.trim();if(!code){status('Enter your host access code');return}await json('/api/login',{code,remember:$('remember').checked});$('token').value='';}
-const health=await json('/api/health');if(health.version!=='0.6')throw Error('Update host to v0.6');storage.remove(KEY);$('forget').hidden=false;menu();status('Host connected · '+health.model+' · v0.6'+(!resume&&$('remember').checked?' · persistent login requested':''));await listCampaigns();
+const health=await json('/api/health');if(health.version!=='0.7')throw Error('Update host to v0.7');storage.remove(KEY);$('forget').hidden=false;menu();status('Host connected · '+health.model+' · v0.7'+(!resume&&$('remember').checked?' · persistent login requested':''));await listCampaigns();
 const invite=new URLSearchParams(location.search).get('campaign');const last=invite||(resume&&storage.get(LAST));if(last){try{state=await json('/api/campaign/'+encodeURIComponent(last));render();status('Adventure resumed')}catch(e){status(e.message)}}
 }
-$('forget').onclick=()=>task(async()=>{await json('/api/logout',{});storage.remove(KEY);storage.remove(LAST);state=null;$('token').value='';$('remember').checked=false;$('setup').hidden=true;$('game').hidden=true;$('lobby').hidden=true;$('forget').hidden=true;status('Disconnected on this device')});
+$('forget').onclick=()=>task(async()=>{stopSpeech();await json('/api/logout',{});storage.remove(KEY);storage.remove(LAST);state=null;$('token').value='';$('remember').checked=false;$('setup').hidden=true;$('game').hidden=true;$('lobby').hidden=true;$('forget').hidden=true;status('Disconnected on this device')});
 $('remember').onchange=()=>{if(!$('remember').checked){storage.remove(KEY);storage.remove(LAST)}};
 $('list').onclick=()=>task(listCampaigns);
 async function task(fn){if(busy)return;busy=true;for(const id of ['connect','create','load','send','refresh','back','list','forget','chatSend','invite','lobbyInvite','lobbyBack','saveCharacter','readyCharacter','releaseSlot','startAdventure','saveSettings','startEncounter','fleeEncounter','recoverCamp','unequipWeapon','unequipArmor'])$(id).disabled=true;try{await fn()}catch(e){status(e.message)}finally{busy=false;for(const id of ['connect','create','load','send','refresh','back','list','forget','chatSend','invite','lobbyInvite','lobbyBack','saveCharacter','readyCharacter','releaseSlot','startAdventure','saveSettings','startEncounter','fleeEncounter','recoverCamp','unequipWeapon','unequipArmor'])$(id).disabled=false}}
@@ -155,15 +155,84 @@ function renderMechanics(){
  $('equipmentStatus').textContent=p?'Weapon: '+(p.equipment.weapon||'None')+' · Armor: '+(p.equipment.armor||'None')+' · Gold: '+p.gold:'Claim a character first';
  const inv=$('inventoryItems'),shop=$('shopItems');inv.replaceChildren();shop.replaceChildren();
  if(!p)return;
- for(const [name,n] of Object.entries(p.items)){if(n<=0)continue;const spec=state.catalog[name],row=document.createElement('fieldset'),legend=document.createElement('legend');legend.textContent=name+' ×'+n;row.append(legend);const desc=document.createElement('p');desc.textContent=describeItem(spec);row.append(desc);
+ for(const [name,n] of Object.entries(p.items)){if(n<=0)continue;const spec=state.catalog[name],row=document.createElement('fieldset'),legend=document.createElement('legend');legend.textContent=name+' ×'+n+(spec?.rarity?' · '+spec.rarity:'');row.append(legend);const desc=document.createElement('p');desc.textContent=describeItem(spec);row.append(desc);
  if(spec?.kind==='weapon'||spec?.kind==='armor')addAction(row,'Equip','equip',{item:name},!!c||p.equipment[spec.kind]===name);
  if(spec?.kind==='consumable')addAction(row,'Use','use',{item:name});
  if(spec)addAction(row,'Sell · '+Math.floor(spec.price/2)+' GP','sell',{item:name},!!c||(n===1&&Object.values(p.equipment).includes(name)));
  inv.append(row)}
- for(const [name,spec] of Object.entries(state.catalog)){const row=document.createElement('fieldset'),legend=document.createElement('legend');legend.textContent=name;row.append(legend);const desc=document.createElement('p');desc.textContent=describeItem(spec);row.append(desc);addAction(row,'Buy · '+spec.price+' GP','buy',{item:name},!!c||p.gold<spec.price);shop.append(row)}
+ for(const [name,spec] of Object.entries(state.shop_catalog)){const row=document.createElement('fieldset'),legend=document.createElement('legend');legend.textContent=name;row.append(legend);const desc=document.createElement('p');desc.textContent=describeItem(spec);row.append(desc);addAction(row,'Buy · '+spec.price+' GP','buy',{item:name},!!c||p.gold<spec.price);shop.append(row)}
 }
 $('startEncounter').onclick=()=>mechanic('encounter',{encounter:Number($('encounterChoice').value)});
 $('fleeEncounter').onclick=()=>mechanic('flee');
 $('recoverCamp').onclick=()=>mechanic('recover');
 $('unequipWeapon').onclick=()=>mechanic('unequip',{item:'weapon'});
 $('unequipArmor').onclick=()=>mechanic('unequip',{item:'armor'});
+
+const synth=window.speechSynthesis;
+const speechAvailable=!!(synth&&window.SpeechSynthesisUtterance);
+let speechRun=0,artRun=0,artCampaign='',speechVoices=[];
+const voiceProfiles={neutral:[1,1],goblin:[1.35,1.12],deep:[.72,.9],soft:[1.08,.87],robotic:[.85,.93],bright:[1.23,1.05]};
+function refreshVoices(){
+ if(!speechAvailable)return;
+ const select=$('voiceChoice'),wanted=select.value||storage.get('lr-voice')||'';
+ speechVoices=synth.getVoices();
+ select.replaceChildren(new Option('Device default',''),...speechVoices.map(v=>new Option(v.name+' ('+v.lang+')',v.voiceURI)));
+ if(speechVoices.some(v=>v.voiceURI===wanted))select.value=wanted;
+}
+function stopSpeech(){speechRun++;if(speechAvailable)synth.cancel();$('speechStatus').textContent=''}
+function speechSegments(text,profile='neutral'){
+ const result=[];
+ for(const line of text.split(/\n+/)){
+ const match=line.match(/^\s*(.{1,70}?)\s*\[voice:\s*(goblin|deep|soft|robotic|bright|neutral)\s*\]\s*:\s*(.+)$/i);
+ const content=match?match[3]:line.replace(/\[voice:\s*[^\]]+\]/gi,'');
+ const style=match&&$('npcVoices').checked?match[2].toLowerCase():profile;
+ for(const phrase of content.match(/[^.!?]+[.!?]*|[.!?]+/g)||[]){const part=phrase.trim();if(part)result.push({text:part,style})}
+ }
+ return result;
+}
+function readSpeech(text,profile='neutral'){
+ if(!speechAvailable){$('speechStatus').textContent='Speech playback is unavailable in this browser. Try your device read-aloud accessibility feature.';return}
+ stopSpeech();const run=speechRun,segments=speechSegments(text,profile);
+ if(!segments.length){$('speechStatus').textContent='No text to read';return}
+ const voice=speechVoices.find(v=>v.voiceURI===$('voiceChoice').value);
+ const rate=Number($('voiceRate').value)||1;
+ $('speechStatus').textContent='Reading aloud…';
+ let i=0;
+ function next(){
+ if(run!==speechRun)return;
+ if(i>=segments.length){$('speechStatus').textContent='Finished reading';return}
+ const part=segments[i++],u=new SpeechSynthesisUtterance(part.text),[pitch,speed]=voiceProfiles[part.style]||voiceProfiles.neutral;
+ if(voice)u.voice=voice;else u.lang='en-US';u.pitch=pitch;u.rate=Math.max(.5,Math.min(1.8,rate*speed));
+ u.onend=next;u.onerror=e=>{if(run===speechRun)$('speechStatus').textContent='Voice playback stopped: '+e.error};
+ synth.speak(u);
+ }
+ next();
+}
+function renderNarration(){
+ const panel=$('readHistory');panel.replaceChildren();
+ for(const entry of state.log.filter(e=>e.speaker==='Dungeon Master').slice(-5).reverse()){
+ const b=document.createElement('button');b.textContent='🔊 '+entry.text.replace(/\[voice:[^\]]+\]/gi,'').slice(0,85)+'…';b.onclick=()=>readSpeech(entry.text);panel.append(b);
+ }
+}
+$('readLatest').onclick=()=>{const e=[...state.log].reverse().find(x=>x.speaker==='Dungeon Master');if(e)readSpeech(e.text)};
+$('stopReading').onclick=stopSpeech;
+$('voiceChoice').onchange=()=>storage.set('lr-voice',$('voiceChoice').value);
+if(speechAvailable){refreshVoices();synth.addEventListener('voiceschanged',refreshVoices)}else{$('speechStatus').textContent='Browser speech synthesis unavailable'}
+function renderArt(){
+ if(artCampaign!==state.id){artCampaign=state.id;artRun++;$('artImage').hidden=true;$('artImage').removeAttribute('src')}
+ $('artStatus').textContent=state.art_enabled?'Local art engine enabled; generation may take time.':'Optional art engine not configured. Gameplay and voice still work.';
+ const kind=$('artKind').value,select=$('artSubject'),previous=select.value;
+ $('npcLabel').hidden=kind!=='npc';select.parentElement.hidden=kind==='scene'||kind==='npc';
+ const choices=kind==='character'?state.players.map((p,i)=>new Option(p.name,String(i))):kind==='item'?[...new Set(state.players.flatMap(p=>Object.keys(p.items).filter(k=>p.items[k]>0)))].map(k=>new Option(k,k)):[];
+ select.replaceChildren(...choices);if(choices.some(x=>x.value===previous))select.value=previous;
+ $('generateArt').disabled=!state.art_enabled;
+}
+$('artKind').onchange=renderArt;
+$('generateArt').onclick=async()=>{
+ if(!state||!state.art_enabled)return;
+ const id=state.id,kind=$('artKind').value,key=kind==='npc'?$('npcDescription').value:$('artSubject').value,run=++artRun;
+ $('generateArt').disabled=true;$('artStatus').textContent='Generating local artwork…';
+ try{const result=await json('/api/art',{id,kind,key});if(run!==artRun||state?.id!==id)return;$('artImage').src=result.url;$('artImage').hidden=false;$('artStatus').textContent='Artwork ready (cached on host)'}
+ catch(e){if(run===artRun)$('artStatus').textContent=e.message}
+ finally{if(run===artRun)$('generateArt').disabled=!state?.art_enabled}
+};
