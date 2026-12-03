@@ -38,6 +38,7 @@ def identity(value):
         return pid if hmac.compare_digest(sig,signature(pid+'.'+expiry)) else None
     except (ValueError,TypeError): return None
 def normalize(s):
+    s.setdefault('phase','active')
     s.setdefault('owners',{})
     s.setdefault('chat',[])
     s.setdefault('revision',s.get('turn',0))
@@ -46,6 +47,8 @@ def public(s,pid):
     result=dict(s)
     result['mine']=[int(k) for k,v in s['owners'].items() if v==pid]
     result['claimed']=sorted(int(k) for k in s['owners'])
+    result['is_host']=s.get('lobby_host')==pid
+    result.pop('lobby_host',None)
     result.pop('owners',None)
     return result
 def save(s):
@@ -94,7 +97,7 @@ class Handler(BaseHTTPRequestHandler):
         return True
     def do_GET(self):
         if self.path=='/api/health':
-            if self.allowed(): self.reply(200,{'model':MODEL,'version':'0.4','mode':'private-multiplayer'})
+            if self.allowed(): self.reply(200,{'model':MODEL,'version':'0.4.1','mode':'private-multiplayer'})
             return
         if self.path=='/api/campaigns':
             if not self.allowed(): return
@@ -102,7 +105,7 @@ class Handler(BaseHTTPRequestHandler):
             for p in DATA.glob('*.json'):
                 try:
                     s=load(p.stem)
-                    entries.append({'id':s['id'],'title':s['title'],'turn':s['turn'],'players':[x['name'] for x in s['players']],'updated':p.stat().st_mtime})
+                    entries.append({'id':s['id'],'title':s['title'],'turn':s['turn'],'phase':s['phase'],'players':[x['name'] for x in s['players']],'updated':p.stat().st_mtime})
                 except (OSError,ValueError,KeyError,TypeError): continue
             self.reply(200,sorted(entries,key=lambda x:x['updated'],reverse=True))
             return
@@ -112,7 +115,7 @@ class Handler(BaseHTTPRequestHandler):
             except (ValueError,FileNotFoundError): self.reply(404,{'error':'Campaign not found'})
             return
         files={'/':'host.html','/host.html':'host.html','/host.js':'host.js'}
-        name=files.get(self.path)
+        name=files.get(self.path.split('?',1)[0])
         if not name: self.reply(404,{'error':'Not found'}); return
         b=(ROOT/name).read_bytes()
         self.send_response(200); self.send_header('Content-Type','text/javascript; charset=utf-8' if name.endswith('.js') else 'text/html; charset=utf-8'); self.send_header('Content-Length',str(len(b))); self.send_header('Cache-Control','no-store'); self.send_header('X-Content-Type-Options','nosniff'); self.end_headers(); self.wfile.write(b)
@@ -140,16 +143,58 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(200,{'ok':True},self.cookie('',clear=True)); return
             if not self.allowed(): return
             if self.path=='/api/create':
-                names=d.get('players',[])
-                if not isinstance(names,list) or not 1<=len(names)<=6: raise ValueError('Choose 1–6 players')
-                players=[{'name':clean(p.get('name',''),60) or 'Adventurer','species':clean(p.get('species',''),60),'role':clean(p.get('role',''),60),'ability':clean(p.get('ability',''),150),'hp':20,'energy':10,'xp':0,'gold':50,'inventory':['Travel pack','Weapon','Healing potion x2']} for p in names]
-                s={'id':str(uuid.uuid4()),'title':clean(d.get('title','Loreless adventure')),'mode':clean(d.get('mode','Chaos'),40),'turn':0,'players':players,'log':[{'speaker':'Dungeon Master','text':'You arrive at The Questionable Decision, a tavern between realities. A talking chicken guards a suspicious microwave. What do you do?'}]}
+                count=d.get('count')
+                if type(count) is not int or not 1<=count<=6: raise ValueError('Choose 1–6 players')
+                players=[{'name':'Player '+str(i+1),'species':'','role':'','ability':'','hp':20,'energy':10,'xp':0,'gold':50,'inventory':['Travel pack','Weapon','Healing potion x2']} for i in range(count)]
+                s={'id':str(uuid.uuid4()),'title':clean(d.get('title','Loreless adventure')) or 'Loreless adventure','mode':clean(d.get('mode','Classic'),40),'turn':0,'players':players,'log':[],'phase':'lobby','lobby_host':self.pid,'ready':[],'owners':{'0':self.pid}}
                 normalize(s); save(s); self.reply(200,public(s,self.pid)); return
+            if self.path in ('/api/lobby/slot','/api/lobby/character','/api/lobby/start'):
+                if not LOCK.acquire(blocking=False):
+                    self.reply(409,{'error':'Server busy; retry shortly'}); return
+                try:
+                    s=load(d['id'])
+                    if s['phase']!='lobby':
+                        self.reply(409,{'error':'Adventure already started'}); return
+                    if self.path=='/api/lobby/start':
+                        if s.get('lobby_host')!=self.pid:
+                            self.reply(403,{'error':'Only the lobby creator can start'}); return
+                        if len(s['ready'])!=len(s['players']) or len(s['owners'])!=len(s['players']):
+                            self.reply(409,{'error':'All slots must be claimed and ready'}); return
+                        s['phase']='active'
+                        s['log']=[{'speaker':'Dungeon Master','text':'You arrive at The Questionable Decision, a tavern between realities. A talking chicken guards a suspicious microwave. What do you do?'}]
+                    else:
+                        index=d.get('player')
+                        if type(index) is not int or not 0<=index<len(s['players']): raise ValueError('Invalid character slot')
+                        key=str(index)
+                        if self.path=='/api/lobby/slot':
+                            if d.get('release'):
+                                if s['owners'].get(key)!=self.pid:
+                                    self.reply(403,{'error':'Only the owner can release this slot'}); return
+                                del s['owners'][key]
+                                if index in s['ready']: s['ready'].remove(index)
+                                s['players'][index].update(name='Player '+str(index+1),species='',role='',ability='')
+                            else:
+                                if s['owners'].get(key) not in (None,self.pid) or any(v==self.pid and k!=key for k,v in s['owners'].items()):
+                                    self.reply(409,{'error':'Slot taken or you already have a slot'}); return
+                                s['owners'][key]=self.pid
+                        else:
+                            if s['owners'].get(key)!=self.pid:
+                                self.reply(403,{'error':'Claim your own slot first'}); return
+                            name=clean(d.get('name',''),60)
+                            if not name: raise ValueError('Enter a character name')
+                            fields={k:clean(d.get(k,''),150 if k=='ability' else 60) for k in ('species','role','ability')}
+                            s['players'][index].update(name=name,**fields)
+                            if index in s['ready']: s['ready'].remove(index)
+                            if d.get('ready'): s['ready'].append(index)
+                    s['revision']+=1; save(s); self.reply(200,public(s,self.pid)); return
+                finally: LOCK.release()
             if self.path in ('/api/claim','/api/chat'):
                 if not LOCK.acquire(blocking=False):
                     self.reply(409,{'error':'Dungeon Master is busy; try again shortly'}); return
                 try:
                     s=load(d['id'])
+                    if s['phase']!='active':
+                        self.reply(409,{'error':'Use lobby controls until the adventure starts'}); return
                     if self.path=='/api/claim':
                         index=d.get('player')
                         if type(index) is not int or not 0<=index<len(s['players']): raise ValueError('Invalid character')
@@ -173,6 +218,8 @@ class Handler(BaseHTTPRequestHandler):
             if not LOCK.acquire(blocking=False): self.reply(409,{'error':'Another turn is resolving'}); return
             try:
                 s=load(d['id'])
+                if s['phase']!='active':
+                    self.reply(409,{'error':'Adventure has not started'}); return
                 if d.get('turn')!=s['turn']: self.reply(409,{'error':'Campaign advanced; refresh before submitting'}); return
                 index=d.get('player')
                 if type(index) is not int or not 0<=index<len(s['players']): raise ValueError('Invalid player')
@@ -204,7 +251,7 @@ class Handler(BaseHTTPRequestHandler):
             finally: LOCK.release()
         except (ValueError,KeyError,TypeError,AttributeError,FileNotFoundError) as e: self.reply(400,{'error':str(e)})
 if __name__=='__main__':
-    print('Loreless Realms v0.4 — private multiplayer host')
+    print('Loreless Realms v0.4.1 — private multiplayer lobby')
     print('Open http://127.0.0.1:8765')
     print('Host access code: '+TOKEN)
     print('Keep this window open. Do not expose port 8765 or Ollama to the public internet.')
