@@ -106,7 +106,7 @@ def inventory_defaults(p):
 def sync_inventory(p):
     p['inventory']=[name+(' x'+str(n) if n>1 else '') for name,n in p['items'].items() if n>0]
 def normalize(s):
-    s.setdefault('world',{'location':'The Questionable Decision' if s.get('phase','active')=='active' else '', 'locations':{},'npcs':{},'quests':{},'facts':[], 'events':[], 'memory_turn':0})
+    s.setdefault('world',{'location':'', 'locations':{},'npcs':{},'quests':{},'facts':[], 'events':[], 'memory_turn':0})
     s.setdefault('loot_catalog',{})
     s.setdefault('art',{})
     s.setdefault('combat',None)
@@ -233,7 +233,7 @@ def merge_memory(s,proposal,turn):
                 if isinstance(val,str) and val.strip(): rec[field]=clean(val,240)
             if key=='quests':
                 status=row.get('status',old.get('status','active'))
-                rec['status']=status if status in ('active','completed','failed') else old.get('status','active')
+                rec['status']=status if isinstance(status,str) and status in ('active','completed','failed') else old.get('status','active')
                 if old.get('status') in ('completed','failed'): rec['status']=old['status']
             w[key][rid]=rec
     loc=proposal.get('location')
@@ -382,6 +382,8 @@ class Handler(BaseHTTPRequestHandler):
                         if len(s['ready'])!=len(s['players']) or len(s['owners'])!=len(s['players']):
                             self.reply(409,{'error':'All slots must be claimed and ready'}); return
                         s['phase']='active'
+                        s['world']['location']='The Questionable Decision'
+                        s['world']['locations']['the questionable decision']={'name':'The Questionable Decision','description':'A tavern between realities.','visits':1,'turn':0}
                         s['log']=[{'speaker':'Dungeon Master','text':'You arrive at The Questionable Decision, a tavern between realities. A talking chicken guards a suspicious microwave. What do you do?'}]
                     else:
                         index=d.get('player')
@@ -585,7 +587,7 @@ class Handler(BaseHTTPRequestHandler):
                     save(s)
                     try:
                         proposal=extract_memory(s,action,narration,effects)
-                        merge_memory(s,proposal,s['turn']); save(s)
+                        merge_memory(s,proposal,s['turn']); s['revision']+=1; save(s)
                     except Exception as e:
                         print('Memory extraction skipped:',str(e)[:200])
                     emit({'type':'done','state':public(s,self.pid)})
