@@ -1,5 +1,5 @@
 const $=id=>document.getElementById(id);
-let token='',state=null,busy=false,editorKey='',dirty=false;
+let token='',state=null,busy=false,editorKey='',dirty=false,pendingRoll=null;
 const KEY='loreless-host-v03';const LAST='loreless-last-campaign';
 const storage={get(k){try{return localStorage.getItem(k)}catch{return null}},set(k,v){try{localStorage.setItem(k,v);return true}catch{return false}},remove(k){try{localStorage.removeItem(k)}catch{}}};
 const status=t=>{$('status').textContent=t};
@@ -11,7 +11,7 @@ function menu(){$('setup').hidden=false;$('game').hidden=true;$('lobby').hidden=
 async function listCampaigns(){const entries=await json('/api/campaigns');const box=$('saved');box.replaceChildren();if(!entries.length){box.textContent='No saved adventures yet.';return}for(const e of entries){const b=document.createElement('button');b.textContent=e.title+' · '+(e.phase==='lobby'?'Open lobby':'Turn '+e.turn)+' · '+e.players.join(', ');b.onclick=()=>task(async()=>{state=await json('/api/campaign/'+encodeURIComponent(e.id));$('live').textContent='';render();status('Campaign loaded')});box.append(b)}}
 async function connect(resume=false){
 if(!resume){const code=$('token').value.trim();if(!code){status('Enter your host access code');return}await json('/api/login',{code,remember:$('remember').checked});$('token').value='';}
-const health=await json('/api/health');if(health.version!=='0.5')throw Error('Update host to v0.5');storage.remove(KEY);$('forget').hidden=false;menu();status('Host connected · '+health.model+' · v0.5'+(!resume&&$('remember').checked?' · persistent login requested':''));await listCampaigns();
+const health=await json('/api/health');if(health.version!=='0.5.1')throw Error('Update host to v0.5.1');storage.remove(KEY);$('forget').hidden=false;menu();status('Host connected · '+health.model+' · v0.5.1'+(!resume&&$('remember').checked?' · persistent login requested':''));await listCampaigns();
 const invite=new URLSearchParams(location.search).get('campaign');const last=invite||(resume&&storage.get(LAST));if(last){try{state=await json('/api/campaign/'+encodeURIComponent(last));render();status('Adventure resumed')}catch(e){status(e.message)}}
 }
 $('forget').onclick=()=>task(async()=>{await json('/api/logout',{});storage.remove(KEY);storage.remove(LAST);state=null;$('token').value='';$('remember').checked=false;$('setup').hidden=true;$('game').hidden=true;$('lobby').hidden=true;$('forget').hidden=true;status('Disconnected on this device')});
@@ -24,13 +24,13 @@ $('create').onclick=()=>task(async()=>{state=await json('/api/create',{title:$('
 $('load').onclick=()=>task(async()=>{state=await json('/api/campaign/'+encodeURIComponent($('resume').value.trim()));$('live').textContent='';render();status('Campaign loaded')});
 $('back').onclick=()=>task(async()=>{menu();await listCampaigns()});
 $('refresh').onclick=()=>task(async()=>{state=await json('/api/campaign/'+state.id);$('live').textContent='';render();status('Campaign refreshed')});
-$('send').onclick=()=>task(async()=>{const action=$('action').value.trim();if(!action)return;if(!state.mine.length)throw Error('Claim a character first');const request={id:state.id,turn:state.turn,player:Number($('actor').value),action,check:$('check').value};$('live').textContent='';status('Dungeon Master is responding…');let complete=false;const r=await api('/api/turn',request);const reader=r.body.getReader(),decoder=new TextDecoder();let buffer='';try{while(true){const {value,done}=await reader.read();buffer+=decoder.decode(value||new Uint8Array(),{stream:!done});let nl;while((nl=buffer.indexOf('\n'))>=0){const line=buffer.slice(0,nl);buffer=buffer.slice(nl+1);if(!line.trim())continue;const e=JSON.parse(line);if(e.type==='roll')$('live').textContent=e.check+': D20 '+e.value+' '+(e.bonus>=0?'+':'')+e.bonus+' = '+e.total+' (target '+e.dc+') — '+e.outcome+'\n\n';if(e.type==='text')$('live').textContent+=e.text;if(e.type==='error')throw Error(e.error);if(e.type==='done'){state=e.state;complete=true;render();$('live').textContent='';$('action').value='';status('Turn saved')}}if(done)break}}finally{reader.releaseLock()}if(!complete)throw Error('Turn not confirmed. Refresh campaign before retrying.')});
+async function submitRoll(request){$('live').textContent='';status('Dungeon Master is responding…');let complete=false;const r=await api('/api/turn',request);const reader=r.body.getReader(),decoder=new TextDecoder();let buffer='';try{while(true){const {value,done}=await reader.read();buffer+=decoder.decode(value||new Uint8Array(),{stream:!done});let nl;while((nl=buffer.indexOf('\n'))>=0){const line=buffer.slice(0,nl);buffer=buffer.slice(nl+1);if(!line.trim())continue;const e=JSON.parse(line);if(e.type==='roll'){await revealDie(e);$('live').textContent=e.check+': D20 '+e.value+' '+(e.bonus>=0?'+':'')+e.bonus+' = '+e.total+' (target '+e.dc+') — '+e.outcome+'\n\n';}if(e.type==='text')$('live').textContent+=e.text;if(e.type==='error')throw Error(e.error);if(e.type==='done'){state=e.state;complete=true;render();$('live').textContent='';$('action').value='';status('Turn saved')}}if(done)break}}finally{reader.releaseLock()}if(!complete)throw Error('Turn not confirmed. Refresh campaign before retrying.');}
 
 $('remember').checked=true;
 task(async()=>{try{await connect(true)}catch(e){status('Sign in to connect, or retry if the host is offline.')}});
 $('invite').onclick=()=>task(async()=>{const url=new URL(location.origin+'/');url.searchParams.set('campaign',state.id);try{await navigator.clipboard.writeText(url.href);status('Invitation copied. Send privately to a friend already on your Tailscale network.')}catch{prompt('Copy this private campaign link',url.href)}});
 $('chatSend').onclick=()=>task(async()=>{if(!state.mine.length)throw Error('Claim a character first');const text=$('chattext').value.trim();if(!text)return;state=await json('/api/chat',{id:state.id,player:Number($('actor').value),text});$('chattext').value='';render()});
-setInterval(()=>{if(busy||!state||($('game').hidden&&$('lobby').hidden))return;task(async()=>{const next=await json('/api/campaign/'+state.id);if(next.revision!==state.revision){state=next;render();status('Party updated')}})},2000);
+setInterval(()=>{if(busy||pendingRoll||!state||($('game').hidden&&$('lobby').hidden))return;task(async()=>{const next=await json('/api/campaign/'+state.id);if(next.revision!==state.revision){state=next;render();status('Party updated')}})},2000);
 
 const editFields={name:'charName',species:'charSpecies',role:'charRole',ability:'charAbility',background:'charBackground',appearance:'charAppearance',ability_attribute:'charAbilityAttr'};
 for(const id of Object.values(editFields))$(id).addEventListener('input',()=>{dirty=true});
@@ -100,3 +100,45 @@ function renderChecks(){
 }
 function previewCheck(){const p=state?.players[Number($('actor').value)],c=$('check').value;$('checkPreview').textContent=!p||!state.mine.length?'Claim a character first':c==='Signature ability'?'Uses '+p.ability+'; costs 2 energy':c==='Rest'?'Successful breather restores 3 energy':'Roll modifier: '+signed(checkBonus(p,c))}
 $('actor').onchange=renderChecks;$('check').onchange=previewCheck;
+
+const choose=a=>a[Math.floor(Math.random()*a.length)];
+function shuffle(a){a=[...a];for(let i=a.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[a[i],a[j]]=[a[j],a[i]]}return a}
+const origins=['an orbital scrapyard','a forgotten mountain monastery','a wandering carnival','a city beneath the sea','an interdimensional library','a desert trade caravan','a haunted space station','a village of inventors','a fallen kingdom','a traveling guild'];
+const motives=['seeking a lost companion','trying to repay an old debt','searching for an impossible treasure','trying to clear their name','seeking the truth about a vanished mentor','protecting a mysterious heirloom','trying to restore their reputation','hunting a rogue invention'];
+const speciesPool=['Human','Elf','Dwarf','Minotaur','Goblin','Tiefling','Android','Undead','Dragonkin','Alien shapeshifter','Living construct','Feline humanoid','Orc','Fae'];
+const roles=[
+ ['Rune Knight','Runic Strike','strength'],['Shadow Courier','Shadow Step','dexterity'],['Arcane Engineer','Reality Hack','intelligence'],['Starship Medic','Emergency Remedy','wisdom'],['Cursed Guardian','Iron Resolve','constitution'],['Diplomatic Bard','Silver Tongue','charisma'],['Culinary Paladin','Divine Bonk','strength'],['Storm Sorcerer','Thunder Spark','charisma'],['Relic Hunter','Relic Sense','wisdom'],['Cybernetic Ranger','Precision Shot','dexterity'],['Chronomancer','Time Glimpse','intelligence'],['Wasteland Survivor','Last Stand','constitution']];
+$('randomCharacter').onclick=()=>{
+ if(busy||!state||state.phase!=='lobby'||!state.mine.length)return;
+ const role=choose(roles),species=choose(speciesPool);
+ const fields={name:choose(['Astra','Bram','Nyx','Kora','Vex','Orin','Zara','Rune','Thorne','Pip','Milo','Echo','Sable','Juno','Rook'])+' '+choose(['Ironwind','Starfall','Moonforge','Dustwalker','Blackthorn','Brightblade','Voidwalker','Copperleaf','Stormborn','Nightwhistle','Gearheart','Ashwood']),species,role:role[0],ability:role[1],ability_attribute:role[2],background:'From '+choose(origins)+', '+choose(motives)+'.',appearance:choose(['Weathered armor','A long travel coat','An ornate cloak','Practical leather gear','A patchwork uniform','Ceremonial robes'])+' with '+choose(['silver trim','glowing runes','a crimson scarf','a battered satchel','a mysterious pendant','bright blue accents','a polished metal insignia'])+'.'};
+ for(const [k,id] of Object.entries(editFields))$(id).value=fields[k];
+ const stats=shuffle([15,14,13,12,10,8]);loadSheet({attributes:Object.fromEntries(attributes.map((k,i)=>[k,stats[i]])),skills:shuffle(Object.keys(skillMap)).slice(0,2)});
+ dirty=true;status('Random character generated. Edit anything, then Save and ready.');
+};
+function resetDice(){pendingRoll=null;$('dieArt').classList.remove('rolling');$('rollDice').disabled=false;$('cancelDice').disabled=false;$('rollLabel').textContent='Tap to roll';$('dieFace').textContent='?';$('diceResult').textContent='';if($('diceDialog').open)$('diceDialog').close()}
+$('send').onclick=()=>{
+ if(busy||pendingRoll||!state||state.phase!=='active')return;
+ const action=$('action').value.trim();if(!action){status('Enter an action first');return}if(!state.mine.length){status('Claim a character first');return}
+ const player=Number($('actor').value),check=$('check').value;
+ pendingRoll={id:state.id,turn:state.turn,player,action,check};
+ $('diceAction').textContent=state.players[player].name+' · '+check+'\n'+action;
+ $('diceResult').textContent='Modifier '+signed(checkBonus(state.players[player],check))+' · target '+({Story:5,Easy:8,Normal:12,Hard:15,Brutal:18}[state.settings.difficulty]);
+ $('dieFace').textContent='?';$('rollLabel').textContent='Tap to roll';$('diceDialog').showModal();
+};
+$('cancelDice').onclick=()=>{if(!busy)resetDice()};
+$('diceDialog').addEventListener('cancel',e=>{e.preventDefault();if(!busy)resetDice()});
+let rollStarted=0;
+const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+async function revealDie(e){
+ await pause(Math.max(0,1000-(performance.now()-rollStarted)));
+ $('dieArt').classList.remove('rolling');$('dieFace').textContent=String(e.value);$('rollLabel').textContent='D20: '+e.value;
+ $('diceResult').textContent=e.value+' '+signed(e.bonus)+' = '+e.total+' / target '+e.dc+' — '+e.outcome;
+ await pause(1250);if($('diceDialog').open)$('diceDialog').close();
+}
+$('rollDice').onclick=()=>{
+ if(busy||!pendingRoll)return;
+ const request=pendingRoll;
+ $('rollDice').disabled=true;$('cancelDice').disabled=true;$('dieArt').classList.add('rolling');$('rollLabel').textContent='Rolling…';$('diceResult').textContent='Waiting for server roll';rollStarted=performance.now();
+ task(async()=>{try{await submitRoll(request)}finally{resetDice()}});
+};
