@@ -395,7 +395,7 @@ class Handler(BaseHTTPRequestHandler):
             for p in DATA.glob('*.json'):
                 try:
                     s=load(p.stem)
-                    entries.append({'id':s['id'],'title':s['title'],'turn':s['turn'],'phase':s['phase'],'players':[x['name'] for x in s['players']],'updated':p.stat().st_mtime})
+                    entries.append({'id':s['id'],'title':s['title'],'turn':s['turn'],'phase':s['phase'],'players':[x['name'] for x in s['players']],'updated':p.stat().st_mtime,'can_delete':s.get('lobby_host')==self.pid})
                 except (OSError,ValueError,KeyError,TypeError): continue
             self.reply(200,sorted(entries,key=lambda x:x['updated'],reverse=True))
             return
@@ -455,6 +455,20 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception as e:
                     self.reply(503,{'error':'Artwork unavailable: '+str(e)[:200]}); return
                 finally: ART_LOCK.release()
+            if self.path=='/api/campaign/delete':
+                if not LOCK.acquire(blocking=False):
+                    self.reply(409,{'error':'Wait until the current action finishes'}); return
+                try:
+                    s=load(d['id'])
+                    if s.get('lobby_host')!=self.pid:
+                        self.reply(403,{'error':'Only the campaign creator can delete this campaign'}); return
+                    if d.get('confirm')!=s['id']: raise ValueError('Confirm campaign deletion')
+                    source=DATA/(s['id']+'.json')
+                    archive=DATA/'deleted-campaigns'; archive.mkdir(exist_ok=True)
+                    destination=archive/(s['id']+'-'+str(time.time_ns())+'.json')
+                    source.replace(destination); clear_live(s['id'])
+                    self.reply(200,{'ok':True}); return
+                finally: LOCK.release()
             if self.path=='/api/create':
                 count=d.get('count')
                 if type(count) is not int or not 1<=count<=6: raise ValueError('Choose 1–6 players')
@@ -819,6 +833,24 @@ def recover_campaign():
     if s['phase']=='lobby': s['ready']=[i for i in s.get('ready',[]) if str(i) in owners]
     save(s)
     print('Recovery complete. Backup: '+str(backup))
+def archive_campaign():
+    # Local administrator only, server stopped. Also works for legacy campaigns.
+    files=[]
+    for path in sorted(DATA.glob('*.json')):
+        try:
+            obj=load(path.stem); files.append((path,obj))
+        except (OSError,ValueError,KeyError,TypeError): continue
+    if not files: raise SystemExit('No campaigns found.')
+    for i,(path,obj) in enumerate(files,1):
+        print(f"{i}. {obj['title']} | Turn {obj['turn']} | "+', '.join(p['name'] for p in obj['players']))
+    choice=int(input('Campaign number to delete: '))
+    if not 1<=choice<=len(files): raise SystemExit('Invalid selection.')
+    path,obj=files[choice-1]
+    if input('Type DELETE to archive '+obj['title']+': ')!='DELETE': return
+    archive=DATA/'deleted-campaigns'; archive.mkdir(exist_ok=True)
+    destination=archive/(obj['id']+'-'+str(time.time_ns())+'.json')
+    path.replace(destination)
+    print('Campaign removed from active list. Recoverable file: '+str(destination))
 def reset_profile_pin():
     key=profile_name(input('Player profile name: ').strip())
     rows=profiles()
@@ -830,6 +862,8 @@ def reset_profile_pin():
 if __name__=='__main__':
     if '--recover' in sys.argv:
         recover_campaign(); sys.exit(0)
+    if '--delete-campaign' in sys.argv:
+        archive_campaign(); sys.exit(0)
     if '--reset-pin' in sys.argv:
         reset_profile_pin(); sys.exit(0)
     print('Loreless Realms v0.9.4 — persistent player profiles')
