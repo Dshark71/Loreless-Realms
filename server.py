@@ -14,6 +14,8 @@ def set_live(cid,**fields):
     with LIVE_LOCK: LIVE.setdefault(cid,{}).update(fields)
 def live_snapshot(cid):
     with LIVE_LOCK: return dict(LIVE.get(cid,{}))
+def public_live(cid):
+    return {k:v for k,v in live_snapshot(cid).items() if k!='plan'}
 def clear_live(cid):
     with LIVE_LOCK: LIVE.pop(cid,None)
 MODEL=os.getenv('LORELESS_MODEL','qwen3:8b')
@@ -283,6 +285,7 @@ def decide_check(s,p,action,requested):
         if not s['combat'] or not weapon.get('power') or p['energy']<weapon['power_cost']:raise ValueError('Equip a magical weapon and have sufficient energy')
         return requested,'Magical weapon power requires a combat check.',{}
     if s['combat'] and requested in ('Defend','Flee'): return requested,'Combat action requires a check.',{}
+    if requested=='Rest' and s['combat']:raise ValueError('Rest is unavailable during combat')
     if requested in ('Combat attack','Signature ability','Rest') and requested not in allowed:
         raise ValueError('That mechanical action is unavailable')
     offensive=bool(re.search(r'\b(attack|stab|slash|shoot|punch|kick|fight|swing|fireball|smite|strike)\b',action,re.I))
@@ -301,15 +304,17 @@ def decide_check(s,p,action,requested):
     enemy=clean(enemy,80) if isinstance(enemy,str) else ''
     names=result.get('enemies',[])
     names=[clean(x,60) for x in names[:4] if isinstance(x,str) and x.strip()] if isinstance(names,list) else []
-    if not s['combat'] and (enemy or names or (offensive and not result)):
+    direct_attack=bool(re.search(r'^\s*(?:i\s+)?(?:attack|stab|slash|shoot|punch|kick|strike|smite)\b',action,re.I))
+    if not s['combat'] and (enemy or names or direct_attack):
         encounter=new_encounter(s,names or [enemy or 'Hostile opponent'],result.get('boss') is True)
     else: encounter=None
     check=result.get('check')
     if not isinstance(check,str) or check not in ['No roll',*allowed]: check=requested if requested in allowed else 'Unmodified'
     if requested in ('Signature ability','Rest','Combat attack'): check=requested
     elif s['combat'] or encounter: check='Combat attack'
-    elif risky and check=='No roll': check=requested if requested in allowed else ('Investigation' if 'Investigation' in allowed and re.search(r'\b(search|investigate)\b',action,re.I) else 'Unmodified')
+    elif (risky and not re.search(r'^\s*(?:i\s+)?(?:ask|talk|discuss|read|mention)\b',action,re.I)) and check=='No roll': check=requested if requested in allowed else ('Investigation' if 'Investigation' in allowed and re.search(r'\b(search|investigate)\b',action,re.I) else 'Unmodified')
     if encounter and check!='Signature ability': check='Combat attack'
+    if s['combat'] and check not in ('Signature ability','Combat attack'):check='Combat attack'
     reason=result.get('reason','')
     reason=clean(reason,180) if isinstance(reason,str) else ''
     if encounter or s['combat']: reason='Hostile encounter: a mechanical combat check is required.'
@@ -427,7 +432,7 @@ def public(s,pid):
     result['paths']=PATHS;result['talent_catalog']=TALENTS
     result['test_mode']=test_mode(s)
     result['active_player']=turn_info(s) if s['phase']=='active' else None
-    result['live_turn']=live_snapshot(s['id'])
+    result['live_turn']=public_live(s['id'])
     result['catalog']=catalog(s)
     result['encounters']=ENCOUNTERS
     merchant=local_merchant(s)
@@ -595,13 +600,13 @@ class Handler(BaseHTTPRequestHandler):
         return True
     def do_GET(self):
         if self.path=='/api/health':
-            if self.allowed(): self.reply(200,{'model':MODEL,'version':'0.10.0','mode':'private-multiplayer'})
+            if self.allowed(): self.reply(200,{'model':MODEL,'version':'0.10.1','mode':'private-multiplayer'})
             return
         if self.path.startswith('/api/live/'):
             if not self.allowed(): return
             try:
                 s=load(self.path.rsplit('/',1)[-1])
-                self.reply(200,{'revision':s['revision'],'turn':s['turn'],'round':s['round'],'active_player':turn_info(s),'live':live_snapshot(s['id'])})
+                self.reply(200,{'revision':s['revision'],'turn':s['turn'],'round':s['round'],'active_player':turn_info(s),'live':public_live(s['id'])})
             except (ValueError,FileNotFoundError): self.reply(404,{'error':'Campaign not found'})
             return
         if self.path=='/api/campaigns':
@@ -763,6 +768,7 @@ class Handler(BaseHTTPRequestHandler):
                         self.reply(403,{'error':'Choose your own character'}); return
                     p=s['players'][index]; op=d.get('op'); item=d.get('item','')
                     c=s['combat']; spec=catalog(s).get(item) if isinstance(item,str) else None
+                    if live_snapshot(s['id']).get('phase')=='awaiting_roll':raise ValueError('Finish or pass the pending dice roll before changing inventory or character state')
                     if op in ('choose_path','attribute','talent','companion','learn_spell'):
                         if c or live_snapshot(s['id']).get('phase')=='awaiting_roll':raise ValueError('Develop characters outside combat')
                         if op=='choose_path':
@@ -961,7 +967,7 @@ class Handler(BaseHTTPRequestHandler):
                             if not enemy: raise ValueError('Enter an enemy name')
                             s['combat']=new_encounter(s,[enemy])
                             s['log'].append({'speaker':'System','text':'Test encounter started: '+enemy+'.'})
-                            answer='Test encounter started against '+enemy+' (24 HP). The next active player can make a combat attack.'
+                            answer='Test encounter started against '+enemy+' ('+str(s['combat']['hp'])+' HP). The next active player can make a combat attack.'
                         else:
                             s['dm_coaching'].append({'instruction':instruction,'by':name,'turn':s['turn']})
                             s['dm_coaching']=s['dm_coaching'][-12:]
@@ -1128,8 +1134,14 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     emit(roll_event)
                     chunks=[]
-                    for part in ollama(messages,settings):
-                        chunks.append(part); set_live(s['id'],text=''.join(chunks)); emit({'type':'text','text':part})
+                    try:
+                        for part in ollama(messages,settings):
+                            chunks.append(part); set_live(s['id'],text=''.join(chunks)); emit({'type':'text','text':part})
+                    except Exception as error:
+                        print('Narration unavailable:',str(error)[:180]);chunks=[]
+                    if not ''.join(chunks).strip():
+                        fallback='The action resolves '+('without a check' if die is None else 'with '+str(total)+' against '+str(dc)+' ('+outcome+')')+'. '+ ' '.join(effects)+' What do you do next?'
+                        chunks=[fallback];set_live(s['id'],text=fallback);emit({'type':'text','text':fallback})
                     narration=''.join(chunks).strip()
                     if not narration: raise RuntimeError('Empty model response')
                     s['log'] += [{'speaker':p['name'],'text':action},{'speaker':'Dice','text':'No roll required — routine action' if die is None else f'{check}: D20 {die} {bonus:+d} = {total} (target {dc}) — {outcome}'},{'speaker':'Dungeon Master','text':narration}]
@@ -1216,7 +1228,7 @@ if __name__=='__main__':
         recover_campaign(); sys.exit(0)
     if '--delete-campaign' in sys.argv:
         archive_campaign(); sys.exit(0)
-    print('Loreless Realms v0.9.5 — TestMode coaching')
+    print('Loreless Realms v0.10.1 — Stability build')
     print('Open http://127.0.0.1:8765')
     print('Host access code: '+TOKEN)
     print('Keep this window open. Do not expose port 8765 or Ollama to the public internet.')
