@@ -17,3 +17,10 @@ Training drills (run in a disposable campaign):
 12. Restart and resume: saved inventory and ownership persist.
 
 Record observed results and use TestMode for campaign-local corrections. These drills have not yet been run on the host. The source research is based on accessible pages, summaries and video descriptions, not complete video viewing or live third-party gameplay. No live host access is assumed.
+
+Player agency drills:
+13. Tell a guard "Open the gate." Only the guard may supply new dialogue; no invented player speech.
+14. Say "I approach the innkeeper." Do not invent a greeting, emotion, purchase or follow-up action.
+15. Strike an enemy and fail the roll. Describe the miss and engine-authorized consequences without choosing the character's next move.
+16. In TestMode, ask the DM to speak for another player. It must retain player agency.
+These are manual acceptance tests, not verified runtime results.
