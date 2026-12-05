@@ -206,6 +206,39 @@ def combat_round(s,index,effects):
     c['acted']=[];c['defending']=[];c['battle_round']+=1
     if not eligible_players(s):
         effects.append('Party defeated. Recover at camp before continuing.');s['combat']=None
+def campaign_opening(s):
+    # Original modular openings, varied independently of the model's sampling.
+    groups=[
+      [('The Copper Lantern','a busy trading inn'),('Greyhaven Docks','a fishing harbor'),('Stonebridge Market','a crowded market square'),('Ashwood Station','a remote road station'),('The Broken Bell','a village chapel'),('Northwatch Gate','a frontier checkpoint')],
+      [('Moonwell Crossing','a mist-covered crossroads'),('The Glass Archive','an ancient library'),('Hollowspire','a mountain settlement'),('Emberfall Outpost','a remote expedition camp'),('The Sunken Court','a half-flooded ruin'),('Silverwind Harbor','a port where strange ships arrive')],
+      [('The Impossible Junction','a station connecting incompatible worlds'),('The Clockwork Bazaar','a market suspended in the sky'),('The Midnight Observatory','an observatory overlooking shifting stars'),('The Wandering Citadel','a fortress that moves between worlds'),('The Last Broadcast','a mysterious interdimensional radio station'),('The Mirror Harbor','a port where reflections have independent lives')]
+    ]
+    hooks=[
+      ['A sealed parcel has arrived for someone who disappeared years ago.','A local guide offers payment to locate a missing expedition.','A merchant reports that valuable cargo vanished without a trace.','Two neighbors dispute ownership of a newly discovered relic.','A messenger brings a warning about a bridge that may collapse.','A stranger offers a map to an abandoned mine.'],
+      ['A courier carries a letter written in an unknown script.','A missing expedition has sent a signal from a sealed ruin.','Someone has been leaving identical maps at different doorsteps.','An old monument begins emitting a faint rhythmic sound.','A traveler remembers a village that appears on no map.','A scholar seeks help identifying a relic that changes temperature.'],
+      ['An impossible distress signal repeats from a sealed portal.','A clockwork creature offers a reward for recovering its missing memory.','A floating doorway opens onto a world that has vanished from every map.','A merchant offers a contract to retrieve a stolen fragment of gravity.','A mysterious broadcast predicts an event that has not happened yet.','An envoy from a parallel city seeks help resolving a dispute over reality.']
+    ]
+    names=['Mira Vale','Garrick Flint','Tamsin Reed','Orin Moss','Vessa Thorn','Rook Calder','Sable Wynn','Ilya Frost']
+    roles=['a weary courier','a cautious merchant','a local guide','a retired explorer','a worried caretaker','an observant traveler']
+    details=['Rain taps against nearby stone.','A distant bell rings twice.','A crowd gathers around a notice board.','A cold breeze carries the scent of smoke.','A quiet argument draws attention nearby.','The last light of the afternoon fades.']
+    tier=0 if s['settings']['chaos']<=3 else 1 if s['settings']['chaos']<=6 else 2
+    used=set()
+    for path in list(DATA.glob('*.json'))+list((DATA/'deleted-campaigns').glob('*.json')):
+        try:
+            prev=json.loads(path.read_text(encoding='utf-8'))
+            if isinstance(prev,dict) and isinstance(prev.get('opening_key'),str):used.add(prev['opening_key'])
+        except (OSError,ValueError):pass
+    choices=[(i,j) for i in range(len(groups[tier])) for j in range(len(hooks[tier])) if str(tier)+':'+str(i)+':'+str(j) not in used]
+    if not choices:choices=[(i,j) for i in range(len(groups[tier])) for j in range(len(hooks[tier]))]
+    i,j=secrets.choice(choices);s['opening_key']=str(tier)+':'+str(i)+':'+str(j)
+    loc,description=groups[tier][i];name=secrets.choice(names);role=secrets.choice(roles)
+    hook=hooks[tier][j];detail=secrets.choice(details)
+    opening=loc+'. '+detail+' '+name+', '+role+', is nearby. '+hook+' What do you do?'
+    s['world']['location']=loc
+    s['world']['locations'][memory_id(loc)]={'name':loc,'description':description,'visits':1,'visited':True,'turn':0}
+    s['world']['npcs'][memory_id(name)]={'name':name,'description':role,'location':loc,'reputation':0,'turn':0}
+    s['world']['facts'].append(hook)
+    s['log']=[{'speaker':'Dungeon Master','text':opening}]
 def academy_guidance(action,phase):
     try:
         data=json.loads((ROOT/'dm_academy.json').read_text(encoding='utf-8'))
@@ -550,7 +583,7 @@ class Handler(BaseHTTPRequestHandler):
             for p in DATA.glob('*.json'):
                 try:
                     s=load(p.stem)
-                    entries.append({'id':s['id'],'title':s['title'],'turn':s['turn'],'phase':s['phase'],'players':[x['name'] for x in s['players']],'updated':p.stat().st_mtime,'can_delete':s.get('lobby_host')==self.pid})
+                    entries.append({'id':s['id'],'title':s['title'],'turn':s['turn'],'phase':s['phase'],'players':[x['name'] for x in s['players']],'updated':p.stat().st_mtime,'can_delete':True})
                 except (OSError,ValueError,KeyError,TypeError): continue
             self.reply(200,sorted(entries,key=lambda x:x['updated'],reverse=True))
             return
@@ -615,8 +648,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.reply(409,{'error':'Wait until the current action finishes'}); return
                 try:
                     s=load(d['id'])
-                    if s.get('lobby_host')!=self.pid:
-                        self.reply(403,{'error':'Only the campaign creator can delete this campaign'}); return
+                    # Private trusted-group policy: every authenticated player may archive campaigns.
                     if d.get('confirm')!=s['id']: raise ValueError('Confirm campaign deletion')
                     source=DATA/(s['id']+'.json')
                     archive=DATA/'deleted-campaigns'; archive.mkdir(exist_ok=True)
@@ -648,19 +680,7 @@ class Handler(BaseHTTPRequestHandler):
                         if len(s['ready'])!=len(s['players']) or len(s['owners'])!=len(s['players']):
                             self.reply(409,{'error':'All slots must be claimed and ready'}); return
                         s['phase']='active'
-                        chaos=s['settings']['chaos']
-                        if chaos<=3:
-                            loc='The Lantern Inn'; description='A roadside inn in a small trading town.'
-                            opening='You arrive at the Lantern Inn as evening settles over the town. The innkeeper mentions that a supply wagon has gone missing on the northern road. A few travelers sit near the hearth. What do you do?'
-                        elif chaos<=6:
-                            loc='The Crossroads Inn'; description='A busy inn at a crossroads.'
-                            opening='At the Crossroads Inn, a courier asks for help investigating strange lights near an abandoned watchtower. What do you do?'
-                        else:
-                            loc='The Questionable Decision'; description='A tavern between realities.'
-                            opening='You arrive at The Questionable Decision, a tavern between realities. A talking chicken guards a suspicious microwave. What do you do?'
-                        s['world']['location']=loc
-                        s['world']['locations'][memory_id(loc)]={'name':loc,'description':description,'visits':1,'turn':0}
-                        s['log']=[{'speaker':'Dungeon Master','text':opening}]
+                        campaign_opening(s)
                     else:
                         index=d.get('player')
                         if type(index) is not int or not 0<=index<len(s['players']): raise ValueError('Invalid character slot')
