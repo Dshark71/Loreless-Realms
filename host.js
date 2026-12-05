@@ -6,18 +6,18 @@ const status=t=>{$('status').textContent=t};
 async function api(path,body){const r=await fetch(path,{method:body===undefined?'GET':'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},...(body===undefined?{}:{body:JSON.stringify(body)})});if(!r.ok){let e;try{e=await r.json()}catch{}if(r.status===401){storage.remove(KEY);token='';state=null;document.body.classList.remove('in-adventure');$('setup').hidden=true;$('game').hidden=true;$('lobby').hidden=true;$('forget').hidden=true;$('token').value='';}throw Error(r.status===401?'Access code rejected. Enter the current host code.':e?.error||'HTTP '+r.status)}return r}
 async function json(path,body){return (await api(path,body)).json()}
 function render(){if(state.phase==='lobby'){renderLobby();return}$('lobby').hidden=true;editorKey='';dirty=false;const previous=$('actor').value;$('setup').hidden=true;$('game').hidden=false;$('name').textContent=state.title;$('meta').textContent='Turn '+state.turn+' · '+settingsSummary(state.settings)+' · Campaign ID: '+state.id;$('log').textContent=state.log.map(e=>e.speaker+': '+e.text).join('\n\n');$('actor').replaceChildren(...state.players.flatMap((p,i)=>state.mine.includes(i)?[new Option(p.name,i)]:[]));if(state.mine.includes(Number(previous))&&previous!=='')$('actor').value=previous;$('party').textContent=state.players.map(p=>p.name+' · Level '+p.level+' · HP '+p.hp+'/'+p.max_hp+' · Energy '+p.energy+'/'+p.max_energy+' · XP '+p.xp+' · '+p.gold+' GP\n'+Object.entries(p.attributes).map(([k,v])=>k.slice(0,3).toUpperCase()+' '+v).join(' · ')+'\nSkills: '+(p.skills.join(', ')||'None')+'\n'+p.inventory.join(', ')).join('\n\n');$('resume').value=state.id;if($('remember').checked)storage.set(LAST,state.id);
-const claims=$('claims');claims.replaceChildren();state.players.forEach((p,i)=>{const b=document.createElement('button');const mine=state.mine.includes(i),taken=state.claimed.includes(i);b.textContent=p.name+' — '+(mine?'Yours (release)':taken?'Claimed':'Claim character');b.disabled=taken&&!mine;b.onclick=()=>task(async()=>{state=await json('/api/claim',{id:state.id,player:i,release:mine});render();status('Character selection saved')});claims.append(b)});$('chat').textContent=state.chat.map(m=>m.speaker+': '+m.text).join('\n');renderChecks();renderMechanics();renderNarration();renderArt();renderWorld();renderVisuals();}
+const claims=$('claims');claims.replaceChildren();state.players.forEach((p,i)=>{const b=document.createElement('button');const mine=state.mine.includes(i),taken=state.claimed.includes(i);b.textContent=p.name+' — '+(mine?'Yours (release)':taken?'Claimed':'Claim character');b.disabled=taken&&!mine;b.onclick=()=>task(async()=>{state=await json('/api/claim',{id:state.id,player:i,release:mine});render();status('Character selection saved')});claims.append(b)});$('chat').textContent=state.chat.map(m=>m.speaker+': '+m.text).join('\n');renderChecks();renderMechanics();renderNarration();renderArt();renderWorld();renderVisuals();renderTurn(state.live_turn||{});}
 function menu(){stopSpeech();document.body.classList.remove('in-adventure');$('setup').hidden=false;$('game').hidden=true;$('lobby').hidden=true;editorKey='';dirty=false;settingsKey='';settingsDirty=false}
 async function listCampaigns(){const entries=await json('/api/campaigns');const box=$('saved');box.replaceChildren();if(!entries.length){box.textContent='No saved adventures yet.';return}for(const e of entries){const b=document.createElement('button');b.textContent=e.title+' · '+(e.phase==='lobby'?'Open lobby':'Turn '+e.turn)+' · '+e.players.join(', ');b.onclick=()=>task(async()=>{state=await json('/api/campaign/'+encodeURIComponent(e.id));$('live').textContent='';render();status('Campaign loaded')});box.append(b)}}
 async function connect(resume=false){
 if(!resume){const code=$('token').value.trim();if(!code){status('Enter your host access code');return}await json('/api/login',{code,remember:$('remember').checked});$('token').value='';}
-const health=await json('/api/health');if(health.version!=='0.9')throw Error('Update host to v0.9');storage.remove(KEY);$('forget').hidden=false;menu();status('Host connected · '+health.model+' · v0.9'+(!resume&&$('remember').checked?' · persistent login requested':''));await listCampaigns();
+const health=await json('/api/health');if(health.version!=='0.9.1')throw Error('Update host to v0.9.1');storage.remove(KEY);$('forget').hidden=false;menu();status('Host connected · '+health.model+' · v0.9.1'+(!resume&&$('remember').checked?' · persistent login requested':''));await listCampaigns();
 const invite=new URLSearchParams(location.search).get('campaign');const last=invite||(resume&&storage.get(LAST));if(last){try{state=await json('/api/campaign/'+encodeURIComponent(last));render();status('Adventure resumed')}catch(e){status(e.message)}}
 }
 $('forget').onclick=()=>task(async()=>{stopSpeech();await json('/api/logout',{});storage.remove(KEY);storage.remove(LAST);state=null;$('token').value='';$('remember').checked=false;$('setup').hidden=true;$('game').hidden=true;$('lobby').hidden=true;$('forget').hidden=true;status('Disconnected on this device')});
 $('remember').onchange=()=>{if(!$('remember').checked){storage.remove(KEY);storage.remove(LAST)}};
 $('list').onclick=()=>task(listCampaigns);
-async function task(fn){if(busy)return;busy=true;for(const id of ['connect','create','load','send','refresh','back','list','forget','chatSend','invite','lobbyInvite','lobbyBack','saveCharacter','readyCharacter','releaseSlot','startAdventure','saveSettings','startEncounter','fleeEncounter','recoverCamp','unequipWeapon','unequipArmor'])$(id).disabled=true;try{await fn()}catch(e){status(e.message)}finally{busy=false;for(const id of ['connect','create','load','send','refresh','back','list','forget','chatSend','invite','lobbyInvite','lobbyBack','saveCharacter','readyCharacter','releaseSlot','startAdventure','saveSettings','startEncounter','fleeEncounter','recoverCamp','unequipWeapon','unequipArmor'])$(id).disabled=false}}
+async function task(fn){if(busy)return;busy=true;for(const id of ['connect','create','load','send','refresh','back','list','forget','chatSend','invite','lobbyInvite','lobbyBack','saveCharacter','readyCharacter','releaseSlot','startAdventure','saveSettings','startEncounter','fleeEncounter','recoverCamp','unequipWeapon','unequipArmor'])$(id).disabled=true;try{await fn()}catch(e){status(e.message)}finally{busy=false;for(const id of ['connect','create','load','send','refresh','back','list','forget','chatSend','invite','lobbyInvite','lobbyBack','saveCharacter','readyCharacter','releaseSlot','startAdventure','saveSettings','startEncounter','fleeEncounter','recoverCamp','unequipWeapon','unequipArmor'])$(id).disabled=false;if(state?.phase==='active'&&!$('game').hidden)renderTurn(currentLive)}}
 
 $('connect').onclick=()=>task(()=>connect(false));
 $('create').onclick=()=>task(async()=>{state=await json('/api/create',{title:$('title').value,mode:$('mode').value,count:Number($('count').value),settings:readSettings(false)});editorKey='';dirty=false;render();status('Lobby created. Invite your party.')});
@@ -30,7 +30,23 @@ $('remember').checked=true;
 task(async()=>{try{await connect(true)}catch(e){status('Sign in to connect, or retry if the host is offline.')}});
 $('invite').onclick=()=>task(async()=>{const url=new URL(location.origin+'/');url.searchParams.set('campaign',state.id);try{await navigator.clipboard.writeText(url.href);status('Invitation copied. Send privately to a friend already on your Tailscale network.')}catch{prompt('Copy this private campaign link',url.href)}});
 $('chatSend').onclick=()=>task(async()=>{if(!state.mine.length)throw Error('Claim a character first');const text=$('chattext').value.trim();if(!text)return;state=await json('/api/chat',{id:state.id,player:Number($('actor').value),text});$('chattext').value='';render()});
-setInterval(()=>{if(busy||pendingRoll||!state||($('game').hidden&&$('lobby').hidden))return;task(async()=>{const next=await json('/api/campaign/'+state.id);if(next.revision!==state.revision){state=next;render();status('Party updated')}})},2000);
+let pollRunning=false;
+setInterval(async()=>{
+ if(pollRunning||!state||($('game').hidden&&$('lobby').hidden))return;
+ const cid=state.id;pollRunning=true;
+ try{
+ if(state.phase==='lobby'){if(busy)return;const next=await json('/api/campaign/'+cid);if(state?.id===cid&&!busy&&next.revision!==state.revision){state=next;render()}return}
+ const snapshot=await json('/api/live/'+cid);
+ if(state?.id!==cid||$('game').hidden)return;
+ if(!busy&&snapshot.revision!==state.revision){
+ const next=await json('/api/campaign/'+cid);
+ if(state?.id!==cid||busy||$('game').hidden)return;
+ state=next;render();
+ }else if(!busy){state.active_player=snapshot.active_player;state.round=snapshot.round}
+ renderTurn(snapshot.live||{});
+ }catch(e){if(state?.id===cid&&!busy)status(e.message)}
+ finally{pollRunning=false}
+},450);
 
 const editFields={name:'charName',species:'charSpecies',role:'charRole',ability:'charAbility',background:'charBackground',appearance:'charAppearance',ability_attribute:'charAbilityAttr'};
 for(const id of Object.values(editFields))$(id).addEventListener('input',()=>{dirty=true});
@@ -99,7 +115,7 @@ function renderChecks(){
  previewCheck();
 }
 function previewCheck(){const p=state?.players[Number($('actor').value)],c=$('check').value;$('checkPreview').textContent=!p||!state.mine.length?'Claim a character first':c==='Signature ability'?'Uses '+p.ability+'; costs 2 energy':c==='Rest'?'Successful breather restores 3 energy':'Roll modifier: '+signed(checkBonus(p,c))}
-$('actor').onchange=()=>{renderChecks();renderMechanics();renderVisuals()};$('check').onchange=previewCheck;
+$('actor').onchange=()=>{renderChecks();renderMechanics();renderVisuals();renderTurn(currentLive)};$('check').onchange=previewCheck;
 
 const choose=a=>a[Math.floor(Math.random()*a.length)];
 function shuffle(a){a=[...a];for(let i=a.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[a[i],a[j]]=[a[j],a[i]]}return a}
@@ -118,9 +134,9 @@ $('randomCharacter').onclick=()=>{
 };
 function resetDice(){clearInterval(diceTicker);diceTicker=null;pendingRoll=null;$('dieArt').classList.remove('rolling');$('rollDice').disabled=false;$('cancelDice').disabled=false;$('rollLabel').textContent='Tap to roll';$('dieFace').textContent='?';$('diceResult').textContent='';if($('diceDialog').open)$('diceDialog').close()}
 $('send').onclick=()=>{
- if(busy||pendingRoll||!state||state.phase!=='active')return;
+ if(busy||pendingRoll||!state||state.phase!=='active'||!canAct())return;
  const action=$('action').value.trim();if(!action){status('Enter an action first');return}if(!state.mine.length){status('Claim a character first');return}
- const player=Number($('actor').value),check=$('check').value;
+ const player=state.active_player,check=$('check').value;
  pendingRoll={id:state.id,turn:state.turn,player,action,check};
  $('diceAction').textContent=state.players[player].name+' · '+check+'\n'+action;
  $('diceResult').textContent='Modifier '+signed(checkBonus(state.players[player],check))+' · target '+({Story:5,Easy:8,Normal:12,Hard:15,Brutal:18}[state.settings.difficulty]);
@@ -137,7 +153,7 @@ async function revealDie(e){
  await pause(1250);if($('diceDialog').open)$('diceDialog').close();
 }
 $('rollDice').onclick=()=>{
- if(busy||!pendingRoll)return;
+ if(busy||!pendingRoll||!canAct())return;
  const request=pendingRoll;
  $('rollDice').disabled=true;$('cancelDice').disabled=true;$('dieArt').classList.add('rolling');$('rollLabel').textContent='Rolling…';$('diceResult').textContent='Waiting for server roll';rollStarted=performance.now();diceTicker=setInterval(()=>{$('dieFace').textContent=String(1+Math.floor(Math.random()*20))},95);
  task(async()=>{try{await submitRoll(request)}finally{resetDice()}});
@@ -299,4 +315,35 @@ function renderVisuals(){
  if(state.combat){const c=state.combat,card=node('article','character-card');card.append(node('small','','ACTIVE ENCOUNTER'),node('h3','',c.name),meter('Enemy health',c.hp,c.max_hp),node('p','','Counterattack '+c.attack+' · Reward '+c.reward+' GP'));enemy.append(card)}
  $('combatAct').disabled=!state.combat||!p;
 }
-$('combatAct').onclick=()=>{if(!state?.combat||!state.mine.length)return;selectView('story');$('check').value='Combat attack';previewCheck();$('action').focus()};
+$('combatAct').onclick=()=>{if(!state?.combat||!canAct())return;selectView('story');$('check').value='Combat attack';previewCheck();$('action').focus()};
+
+let currentLive={};
+function canAct(){
+ return !!(state&&state.phase==='active'&&state.active_player!==null&&state.mine.includes(state.active_player)&&!['narrating','remembering'].includes(currentLive.phase));
+}
+function renderTurn(live){
+ if(!state||state.phase!=='active'||$('game').hidden)return;
+ currentLive=live||{};
+ const active=state.active_player,who=active===null?'No eligible player':state.players[active]?.name||'Unknown';
+ const resolving=['narrating','remembering'].includes(currentLive.phase);
+ const mine=state.mine.includes(active);
+ $('turnBanner').textContent='Round '+state.round+' · '+(resolving?(currentLive.name||who)+(currentLive.phase==='remembering'?' — saving world memory':' — action resolving'):mine?'Your turn: '+who:who+'’s turn');
+ const order=$('turnOrder');order.replaceChildren();
+ state.players.forEach((p,i)=>{const el=node('span','turn-chip'+(i===active?' current':''),p.name+(p.hp<=0?' (down)':!state.claimed.includes(i)?' (unclaimed)':''));order.append(el)});
+ if(mine&&$('actor').value!==String(active)&&!busy&&!pendingRoll){$('actor').value=String(active);renderChecks();renderMechanics();renderVisuals()}
+ const allowed=canAct()&&!busy&&!pendingRoll;
+ for(const id of ['send','passTurn','action','check'])$(id).disabled=!allowed;
+ $('combatAct').disabled=!allowed||!state.combat;
+ $('turnHint').textContent=resolving?'Waiting for the Dungeon Master to finish.':mine?'You may act or pass.':'Wait for your character’s turn.';
+ const show=!!currentLive.phase&&currentLive.turn>=state.turn-(resolving?1:0);
+ $('sharedLive').hidden=!show;
+ if(show){
+ $('sharedSpeaker').textContent=(currentLive.name||'Player')+' · LIVE ACTION';
+ $('sharedAction').textContent=currentLive.action||'';
+ const e=currentLive.roll;
+ $('sharedRoll').textContent=e?e.check+': D20 '+e.value+' '+signed(e.bonus)+' = '+e.total+' (target '+e.dc+') — '+e.outcome:'';
+ $('sharedText').textContent=(currentLive.text||'').replace(/\s*\[voice:[^\]]+\]/gi,'');
+ $('sharedPhase').textContent=currentLive.error||(currentLive.phase==='remembering'?'Narration complete · updating world memory':currentLive.phase==='narrating'?'Dungeon Master is narrating…':'');
+ }
+}
+$('passTurn').onclick=()=>{if(!canAct()||busy||pendingRoll)return;task(async()=>{state=await json('/api/pass',{id:state.id,turn:state.turn});$('action').value='';render();status('Turn passed')})};
