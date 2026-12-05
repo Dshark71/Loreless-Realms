@@ -11,7 +11,7 @@ function menu(){stopSpeech();document.body.classList.remove('in-adventure');$('s
 async function listCampaigns(){const entries=await json('/api/campaigns');const box=$('saved');box.replaceChildren();if(!entries.length){box.textContent='No saved adventures yet.';return}for(const e of entries){const b=document.createElement('button');b.textContent=e.title;const info=document.createElement('small');info.textContent=(e.phase==='lobby'?'Open lobby':'Turn '+e.turn)+' · '+e.players.join(', ');b.append(info);b.onclick=()=>task(async()=>{state=await json('/api/campaign/'+encodeURIComponent(e.id));$('live').textContent='';render();status('Campaign loaded')});const row=document.createElement('div');row.className='saved-campaign-row';row.append(b);if(e.can_delete){const del=document.createElement('button');del.type='button';del.className='delete-campaign';del.textContent='Delete';del.setAttribute('aria-label','Delete '+e.title);del.onclick=()=>{if(!confirm('Delete "'+e.title+'" for EVERY player? A recovery copy will remain on the host.'))return;task(async()=>{await json('/api/campaign/delete',{id:e.id,confirm:e.id});if(state?.id===e.id){state=null;menu()}if(storage.get(LAST)===e.id)storage.remove(LAST);await listCampaigns();status('Campaign deleted from active list')})};row.append(del)}box.append(row)}}
 async function connect(resume=false){
 if(!resume){const code=$('token').value.trim(),name=$('profileName').value.trim();if(!code){status('Enter your host access code');return}if(!name){status('Enter your unique player username');return}await json('/api/login',{code,name,remember:$('remember').checked});if($('remember').checked)storage.set('lr-profile-name',name);$('token').value='';}
-const health=await json('/api/health');if(health.version!=='0.14.0')throw Error('Update host to v0.14.0');storage.remove(KEY);$('forget').hidden=false;menu();status('Host connected · '+health.model+' · v0.14.0'+(!resume&&$('remember').checked?' · persistent login requested':''));await listCampaigns();
+const health=await json('/api/health');if(health.version!=='0.15.0')throw Error('Update host to v0.15.0');storage.remove(KEY);$('forget').hidden=false;menu();status('Host connected · '+health.model+' · v0.15.0'+(!resume&&$('remember').checked?' · persistent login requested':''));await listCampaigns();
 const invite=new URLSearchParams(location.search).get('campaign');const last=invite||(resume&&storage.get(LAST));if(last){try{state=await json('/api/campaign/'+encodeURIComponent(last));render();status('Adventure resumed')}catch(e){status(e.message)}}
 }
 $('forget').onclick=()=>task(async()=>{stopSpeech();await json('/api/logout',{});storage.remove(KEY);storage.remove(LAST);storage.remove('lr-profile-name');state=null;$('token').value='';$('remember').checked=false;$('setup').hidden=true;$('game').hidden=true;$('lobby').hidden=true;$('forget').hidden=true;status('Disconnected on this device')});
@@ -348,23 +348,42 @@ function journalRows(id,rows,format){
  if(!rows.length){const p=document.createElement('p');p.textContent='Nothing recorded yet.';box.append(p);return}
  for(const row of rows){const p=document.createElement('p');p.textContent=format(row);box.append(p)}
 }
+let atlasSelected='',atlasCampaign='',atlasZoom=1;
 function renderWorldMap(w){
  const hour=w.hour??8,day=w.day??1;
  $('worldClock').textContent='Day '+day+' · '+String(hour).padStart(2,'0')+':00 · '+(hour>=6&&hour<18?'Daylight':'Night');
- const map=$('worldMap');map.replaceChildren();
- const locations=Object.entries(w.locations||{}),current=locations.find(([k,l])=>l.name===w.location)?.[0];
- for(const [key,l] of locations){
-  const card=node('div','world-map-card'+(key===current?' current':''));
-  card.append(node('strong','',l.name+(key===current?' · You are here':l.visited?' · Visited':' · Discovered')));
-  const links=(w.routes||[]).filter(e=>e.includes(key)).map(e=>e.find(k=>k!==key));
-  card.append(node('p','world-route','Routes: '+(links.map(k=>w.locations[k]?.name||k).join(', ')||'None recorded')));
-  if(key!==current&&l.visited&&links.includes(current)){
-   const b=node('button','','Travel here · 3 hours');b.disabled=!!state.combat||!canAct();b.onclick=()=>{if(confirm('Travel with the party to '+l.name+'?'))mechanic('travel',{destination:key})};card.append(b);
-  }
-  if(l.description)card.append(node('small','',l.description));map.append(card)
+ const map=$('worldMap'),locations=Object.entries(w.locations||{}),current=locations.find(([k,l])=>l.name===w.location)?.[0],coords=w.atlas||{};
+ if(atlasCampaign!==state.id){atlasCampaign=state.id;atlasSelected=current||locations[0]?.[0]||'';atlasZoom=1}
+ if(!w.locations[atlasSelected])atlasSelected=current||locations[0]?.[0]||'';
+ const sx=map.scrollLeft,sy=map.scrollTop;map.replaceChildren();
+ $('atlasCount').textContent=locations.filter(([k,l])=>l.visited).length+' visited · '+locations.length+' charted';
+ if(!locations.length){map.append(node('p','','Explore the story to discover locations.'));$('atlasDetail').replaceChildren();return}
+ const placed=locations.filter(([k])=>Array.isArray(coords[k]));
+ if(!placed.length){map.append(node('p','','Map coordinates will appear after campaign refresh.'));return}
+ const xs=placed.map(([k])=>coords[k][0]),ys=placed.map(([k])=>coords[k][1]),minX=Math.min(...xs)-1,minY=Math.min(...ys)-1;
+ const width=Math.max(420,(Math.max(...xs)-minX+2)*146),height=Math.max(320,(Math.max(...ys)-minY+2)*108);
+ const canvas=node('div','atlas-canvas');canvas.style.width=width*atlasZoom+'px';canvas.style.height=height*atlasZoom+'px';
+ const xy=k=>[(coords[k][0]-minX)*146*atlasZoom,(coords[k][1]-minY)*108*atlasZoom];
+ const ns='http://www.w3.org/2000/svg',svg=document.createElementNS(ns,'svg');svg.setAttribute('width','100%');svg.setAttribute('height','100%');svg.setAttribute('aria-hidden','true');svg.classList.add('atlas-routes');
+ for(const edge of w.routes||[]){if(!coords[edge[0]]||!coords[edge[1]])continue;const [x1,y1]=xy(edge[0]),[x2,y2]=xy(edge[1]),line=document.createElementNS(ns,'path');line.setAttribute('d','M'+x1+' '+y1+' Q'+((x1+x2)/2+15)+' '+((y1+y2)/2-12)+' '+x2+' '+y2);line.setAttribute('fill','none');line.setAttribute('stroke','#836b43');line.setAttribute('stroke-width','2');line.setAttribute('stroke-dasharray','5 5');svg.append(line)}
+ canvas.append(svg);
+ for(const [k,l] of placed){
+ const [x,y]=xy(k),pin=node('button','atlas-pin'+(k===current?' here':'')+(k===atlasSelected?' selected':'')+(!l.visited?' unvisited':''));pin.type='button';pin.style.left=x+'px';pin.style.top=y+'px';
+ const name=l.name.toLowerCase(),symbol=/inn|tavern|market|city|village|town/.test(name)?'⌂':/cave|dungeon|ruin|crypt/.test(name)?'◆':/tower|castle|fort|gate/.test(name)?'♜':/harbor|dock|river|port/.test(name)?'⚓':'✦';
+ pin.append(node('span','atlas-symbol',symbol),node('span','atlas-name',l.name));pin.setAttribute('aria-label',l.name+(k===current?', current location':l.visited?', visited':', discovered but unvisited'));pin.setAttribute('aria-pressed',String(k===atlasSelected));
+ pin.onclick=()=>{atlasSelected=k;renderWorldMap(w)};canvas.append(pin)
  }
- if(!locations.length)map.append(node('p','','Explore the story to discover locations.'));
+ map.append(canvas);map.scrollLeft=sx;map.scrollTop=sy;
+ const detail=$('atlasDetail');detail.replaceChildren();const l=w.locations[atlasSelected];if(!l)return;
+ detail.append(node('h3','',l.name),node('p','',atlasSelected===current?'Current party location':l.visited?'Previously visited':'Discovered · not visited'),node('p','',l.description||'No description recorded yet.'));
+ const key=state.location_art?.[atlasSelected];const art=artImage(key,l.name,localSceneArt(l.name));art.className='atlas-location-art';detail.append(art);
+ const links=(w.routes||[]).filter(e=>e.includes(atlasSelected)).map(e=>e.find(k=>k!==atlasSelected));detail.append(node('small','','Known routes: '+(links.map(k=>w.locations[k]?.name||k).join(', ')||'None recorded')));
+ if(atlasSelected!==current&&l.visited&&links.includes(current)){const dest=atlasSelected,b=node('button','','Travel here · 3 hours');b.disabled=!!state.combat||!canAct();b.onclick=()=>{if(confirm('Travel with the party to '+l.name+'?'))mechanic('travel',{destination:dest})};detail.append(b)}else if(atlasSelected!==current)detail.append(node('p','','Explore through the story or travel via a connected location.'));
+ if(state.art_enabled&&state.mine.length){const dest=atlasSelected,b=node('button','','Illustrate location');b.disabled=sceneArtBusy;b.onclick=()=>illustrate('location',dest,'atlasArtStatus');detail.append(b)}
 }
+$('atlasZoomIn').onclick=()=>{atlasZoom=Math.min(1.6,atlasZoom+.2);if(state)renderWorldMap(state.world)};
+$('atlasZoomOut').onclick=()=>{atlasZoom=Math.max(.6,atlasZoom-.2);if(state)renderWorldMap(state.world)};
+$('atlasCenter').onclick=()=>{if(!state)return;const current=Object.entries(state.world.locations).find(([k,l])=>l.name===state.world.location)?.[0];if(current)atlasSelected=current;renderWorldMap(state.world);const pin=$('worldMap').querySelector('.atlas-pin.here');if(pin){const map=$('worldMap');map.scrollLeft=pin.offsetLeft-map.clientWidth/2;map.scrollTop=pin.offsetTop-map.clientHeight/2}};
 function renderWorld(){
  const w=state.world;
  renderWorldMap(w);
