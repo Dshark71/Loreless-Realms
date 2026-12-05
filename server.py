@@ -1,5 +1,5 @@
 """Local-only Loreless Realms AI host. Python 3.10+, standard library."""
-import json, os, secrets, threading, urllib.request, urllib.error, uuid, hashlib, hmac, time, sys, re, getpass
+import json, os, secrets, threading, urllib.request, urllib.error, uuid, hashlib, hmac, time, sys, re
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -44,7 +44,6 @@ if not SIGN_FILE.exists():
     except FileExistsError: pass
 SIGN_KEY=SIGN_FILE.read_text(encoding='ascii').strip()
 if len(SIGN_KEY)!=64: raise SystemExit('Invalid session-secret.txt; restore from backup.')
-LOGIN_ATTEMPTS={}
 def profiles():
     return json.loads(PROFILE_FILE.read_text(encoding='utf-8')) if PROFILE_FILE.exists() else {}
 def write_profiles(rows):
@@ -54,27 +53,14 @@ def write_profiles(rows):
 def profile_name(name):
     if not isinstance(name,str) or not re.fullmatch(r'[A-Za-z0-9_-]{3,24}',name): raise ValueError('Use 3–24 letters, numbers, underscores or hyphens for your player name')
     return name.lower()
-def pin_digest(pin,salt):
-    return hashlib.pbkdf2_hmac('sha256',pin.encode(),bytes.fromhex(salt),200000).hex()
-def validate_pin(pin):
-    if not isinstance(pin,str) or not re.fullmatch(r'[0-9]{6,12}',pin): raise ValueError('Choose a personal PIN of 6–12 digits')
-def profile_login(name,pin,create):
-    key=profile_name(name); validate_pin(pin)
+def profile_login(name):
+    key=profile_name(name)
     with PROFILE_LOCK:
         rows=profiles()
-        if create is True or (create=='auto' and key not in rows):
-            if key in rows: raise ValueError('Player name already exists; sign in instead')
-            salt=secrets.token_hex(16)
-            row={'id':secrets.token_hex(16),'salt':salt,'pin_hash':pin_digest(pin,salt)}
-            rows[key]=row; write_profiles(rows); return row['id']
-        now=time.monotonic()
-        attempts=[t for t in LOGIN_ATTEMPTS.get(key,[]) if now-t<300]
-        if len(attempts)>=8: raise ValueError('Too many PIN attempts; retry in five minutes')
-        row=rows.get(key)
-        if not row or not hmac.compare_digest(row['pin_hash'],pin_digest(pin,row['salt'])):
-            LOGIN_ATTEMPTS[key]=attempts+[now]; raise ValueError('Player name or PIN incorrect')
-        LOGIN_ATTEMPTS.pop(key,None)
-        return row['id']
+        if key not in rows:
+            rows[key]={'id':secrets.token_hex(16)}
+            write_profiles(rows)
+        return rows[key]['id']
 def session_for(pid):
     base=pid+'.'+str(int(time.time())+SESSION_AGE)
     return base+'.'+signature(base)
@@ -851,21 +837,11 @@ def archive_campaign():
     destination=archive/(obj['id']+'-'+str(time.time_ns())+'.json')
     path.replace(destination)
     print('Campaign removed from active list. Recoverable file: '+str(destination))
-def reset_profile_pin():
-    key=profile_name(input('Player profile name: ').strip())
-    rows=profiles()
-    if key not in rows: raise SystemExit('Profile not found.')
-    pin=getpass.getpass('New personal PIN (6–12 digits): '); validate_pin(pin)
-    if pin!=getpass.getpass('Repeat PIN: '): raise SystemExit('PINs do not match.')
-    salt=secrets.token_hex(16); rows[key].update(salt=salt,pin_hash=pin_digest(pin,salt)); write_profiles(rows)
-    print('PIN changed; character ownership preserved. Existing signed sessions expire normally.')
 if __name__=='__main__':
     if '--recover' in sys.argv:
         recover_campaign(); sys.exit(0)
     if '--delete-campaign' in sys.argv:
         archive_campaign(); sys.exit(0)
-    if '--reset-pin' in sys.argv:
-        reset_profile_pin(); sys.exit(0)
     print('Loreless Realms v0.9.4 — persistent player profiles')
     print('Open http://127.0.0.1:8765')
     print('Host access code: '+TOKEN)
