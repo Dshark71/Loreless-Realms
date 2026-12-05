@@ -11,7 +11,7 @@ function menu(){stopSpeech();document.body.classList.remove('in-adventure');$('s
 async function listCampaigns(){const entries=await json('/api/campaigns');const box=$('saved');box.replaceChildren();if(!entries.length){box.textContent='No saved adventures yet.';return}for(const e of entries){const b=document.createElement('button');b.textContent=e.title;const info=document.createElement('small');info.textContent=(e.phase==='lobby'?'Open lobby':'Turn '+e.turn)+' · '+e.players.join(', ');b.append(info);b.onclick=()=>task(async()=>{state=await json('/api/campaign/'+encodeURIComponent(e.id));$('live').textContent='';render();status('Campaign loaded')});const row=document.createElement('div');row.className='saved-campaign-row';row.append(b);if(e.can_delete){const del=document.createElement('button');del.type='button';del.className='delete-campaign';del.textContent='Delete';del.setAttribute('aria-label','Delete '+e.title);del.onclick=()=>{if(!confirm('Delete "'+e.title+'" for EVERY player? A recovery copy will remain on the host.'))return;task(async()=>{await json('/api/campaign/delete',{id:e.id,confirm:e.id});if(state?.id===e.id){state=null;menu()}if(storage.get(LAST)===e.id)storage.remove(LAST);await listCampaigns();status('Campaign deleted from active list')})};row.append(del)}box.append(row)}}
 async function connect(resume=false){
 if(!resume){const code=$('token').value.trim(),name=$('profileName').value.trim();if(!code){status('Enter your host access code');return}if(!name){status('Enter your unique player username');return}await json('/api/login',{code,name,remember:$('remember').checked});if($('remember').checked)storage.set('lr-profile-name',name);$('token').value='';}
-const health=await json('/api/health');if(health.version!=='0.11.1')throw Error('Update host to v0.11.1');storage.remove(KEY);$('forget').hidden=false;menu();status('Host connected · '+health.model+' · v0.11.1'+(!resume&&$('remember').checked?' · persistent login requested':''));await listCampaigns();
+const health=await json('/api/health');if(health.version!=='0.12.0')throw Error('Update host to v0.12.0');storage.remove(KEY);$('forget').hidden=false;menu();status('Host connected · '+health.model+' · v0.12.0'+(!resume&&$('remember').checked?' · persistent login requested':''));await listCampaigns();
 const invite=new URLSearchParams(location.search).get('campaign');const last=invite||(resume&&storage.get(LAST));if(last){try{state=await json('/api/campaign/'+encodeURIComponent(last));render();status('Adventure resumed')}catch(e){status(e.message)}}
 }
 $('forget').onclick=()=>task(async()=>{stopSpeech();await json('/api/logout',{});storage.remove(KEY);storage.remove(LAST);storage.remove('lr-profile-name');state=null;$('token').value='';$('remember').checked=false;$('setup').hidden=true;$('game').hidden=true;$('lobby').hidden=true;$('forget').hidden=true;status('Disconnected on this device')});
@@ -202,6 +202,58 @@ function renderExchange(p,c){
   box.append(node('p','',item+' ×'+n));action('Pick up one '+item,'pickup',()=>({item,quantity:1}));
  }
 }
+
+const rarityColors={Common:'#aeb5b2',Uncommon:'#76be94',Rare:'#87b9ed',Epic:'#b997e6',Legendary:'#f3c665'};
+function itemArtwork(name,spec={}){
+ const color=rarityColors[spec.rarity]||rarityColors.Common;
+ const kind=spec.kind||'misc',lower=name.toLowerCase();
+ const staff=/staff|wand|scepter/.test(lower),hammer=/hammer|mace/.test(lower),dagger=/dagger/.test(lower),shield=/shield/.test(lower);
+ let shape='';
+ if(kind==='weapon'&&staff)shape='<path d="M43 112L80 40" stroke="#59412b" stroke-width="10" stroke-linecap="round"/><path d="M43 112L80 40" stroke="#c59a62" stroke-width="3"/><path d="M72 45L62 25 76 9 97 21 93 42 80 49Z" fill="url(#gem)" stroke="#d9c0a0" stroke-width="2"/><path d="M74 15L81 31 96 23M81 31L75 44" fill="none" stroke="#f1ead5" opacity=".7"/>';
+ else if(kind==='weapon'&&hammer)shape='<path d="M47 115L80 49" stroke="#785237" stroke-width="11"/><path d="M47 115L80 49" stroke="#c7a16c" stroke-width="3"/><path d="M59 25L96 42 108 27 111 14 76 0 63 7Z" transform="translate(0 12)" fill="url(#metal)" stroke="#d9c8a5" stroke-width="2"/>';
+ else if(kind==='weapon')shape='<g transform="rotate(34 64 64)"><path d="M59 88L52 '+(dagger?'48':'20')+' 64 '+(dagger?'29':'4')+' 76 '+(dagger?'48':'20')+' 69 88Z" fill="url(#metal)" stroke="#d7d8d4" stroke-width="1.5"/><path d="M64 12V85" stroke="#f1eee2" opacity=".8"/><path d="M44 87Q64 95 84 87L82 97H46Z" fill="url(#gold)" stroke="#594328"/><path d="M59 97H69V116H59Z" fill="#684132" stroke="#b38b58"/><path d="M55 116H73L70 123H58Z" fill="url(#gold)"/></g>';
+ else if(kind==='armor'&&shield)shape='<path d="M28 21L64 10 100 21V62Q98 95 64 117 30 95 28 62Z" fill="url(#metal)" stroke="#c9a86c" stroke-width="4"/><path d="M38 29L64 21 90 29V61Q87 86 64 104 41 86 38 61Z" fill="#263746" stroke="#a48b61"/><path d="M64 34L80 59 64 84 48 59Z" fill="url(#gold)"/>';
+ else if(kind==='armor')shape='<path d="M43 18L25 26 10 50 31 65 39 51 40 110Q64 120 88 110L89 51 97 65 118 50 103 26 85 18 64 35Z" fill="url(#metal)" stroke="#c5ad86" stroke-width="2"/><path d="M43 18L64 35 85 18M41 56Q64 76 87 56M40 84H88M44 96H84" fill="none" stroke="#273643" stroke-width="4"/><path d="M64 39L76 57 64 72 52 57Z" fill="url(#gold)"/>';
+ else if(kind==='consumable')shape='<path d="M52 15H76V37Q96 48 100 76 104 108 64 115 24 108 28 76 32 48 52 37Z" fill="#b6d7d8" fill-opacity=".18" stroke="#c1d6d9" stroke-width="2"/><path d="M33 71Q61 63 95 71L96 83Q95 106 64 110 33 106 32 83Z" fill="url(#gem)" stroke="#d7cda5" stroke-opacity=".4"/><path d="M48 14H80V23H48Z" fill="url(#gold)"/><path d="M54 4H74V14H54Z" fill="#a87e53"/><path d="M43 55Q34 68 38 85" fill="none" stroke="#f7ffff" stroke-opacity=".65" stroke-width="3" stroke-linecap="round"/>';
+ else shape='<path d="M34 39Q28 19 48 14H80Q100 19 94 39L106 103Q64 124 22 103Z" fill="#74573e" stroke="#c39d67" stroke-width="2"/><path d="M34 39Q64 55 94 39M36 46L33 104M92 46L95 104" fill="none" stroke="#b28c5f" stroke-width="3"/><path d="M55 51H73V69H55Z" fill="url(#gold)" stroke="#e2c791"/>';
+ const liquid=kind==='consumable'&&/heal|health|life/.test(lower)?'#be4b63':kind==='consumable'&&/energy|mana|tonic/.test(lower)?'#4d9bd6':color;
+ const svg='<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><defs><linearGradient id="metal" x1="0" x2="1" y1="0" y2="1"><stop stop-color="#edf0e9"/><stop offset=".45" stop-color="#8094a3"/><stop offset=".55" stop-color="#354959"/><stop offset="1" stop-color="#a5b2b9"/></linearGradient><linearGradient id="gold"><stop stop-color="#f0d99d"/><stop offset=".5" stop-color="#af8148"/><stop offset="1" stop-color="#72502d"/></linearGradient><radialGradient id="gem"><stop stop-color="#f4f4dd"/><stop offset=".35" stop-color="'+liquid+'"/><stop offset="1" stop-color="#24303d"/></radialGradient><radialGradient id="glow"><stop stop-color="'+color+'" stop-opacity=".35"/><stop offset="1" stop-color="'+color+'" stop-opacity="0"/></radialGradient></defs><circle cx="64" cy="64" r="60" fill="url(#glow)"/><circle cx="64" cy="64" r="49" fill="none" stroke="'+color+'" stroke-opacity=".15" stroke-dasharray="3 6"/>'+shape+'</svg>';
+ const im=node('img');im.alt='';im.src='data:image/svg+xml,'+encodeURIComponent(svg);return im
+}
+function renderBackpack(p){
+ const inv=$('inventoryItems'),rack=$('equipmentRack');inv.replaceChildren();rack.replaceChildren();
+ const empty=$('inventoryEmpty');empty.hidden=true;
+ if(!p){empty.textContent='Claim a character to view equipment.';empty.hidden=false;return}
+ for(const kind of ['weapon','armor']){
+  const name=p.equipment[kind],slot=node('button','equip-slot');slot.type='button';slot.append(node('small','',kind));
+  if(name){slot.append(itemArtwork(name,state.catalog[name]),node('strong','',name));slot.onclick=()=>inspectItem(name)}
+  else{slot.append(node('strong','','Empty slot'));slot.disabled=true}
+  rack.append(slot)
+ }
+ let rows=Object.entries(p.items).filter(([n,q])=>q>0&&($('inventoryFilter').value==='all'||(state.catalog[n]?.kind||'misc')===$('inventoryFilter').value));
+ const ranks=Object.keys(rarityColors);
+ rows.sort((a,b)=>{const x=state.catalog[a[0]]||{},y=state.catalog[b[0]]||{};return ($('inventorySort').value==='name'?0:$('inventorySort').value==='value'?(y.price||0)-(x.price||0):ranks.indexOf(y.rarity||'Common')-ranks.indexOf(x.rarity||'Common'))||a[0].localeCompare(b[0])});
+ if(!rows.length){empty.textContent='No items in this category.';empty.hidden=false}
+ for(const [name,n] of rows){const spec=state.catalog[name]||{},rarity=spec.rarity||'Common',card=node('button','item-card');card.type='button';card.dataset.rarity=rarity;card.style.setProperty('--rarity',rarityColors[rarity]||rarityColors.Common);card.append(itemArtwork(name,spec),node('span','item-count','×'+n),node('strong','',name),node('small','',rarity+(Object.values(p.equipment).includes(name)?' · Equipped':'')));card.onclick=()=>inspectItem(name);inv.append(card)}
+}
+function inspectItem(name){
+ const p=state?.players[Number($('actor').value)];if(!p||!(p.items[name]>0))return;
+ const spec=state.catalog[name]||{},rarity=spec.rarity||'Common',c=state.combat;
+ $('inspectArt').src=itemArtwork(name,spec).src;$('inspectName').textContent=name;$('inspectRarity').textContent=rarity.toUpperCase()+' · '+(spec.kind||'misc').toUpperCase();$('inspectRarity').style.color=rarityColors[rarity]||rarityColors.Common;
+ $('inspectDescription').textContent=spec.description||'An item carried in your inventory.';
+ const stats=$('inspectStats');stats.replaceChildren(node('p','','Quantity: '+p.items[name]),node('p','',describeItem(spec)),node('p','','Value: '+(spec.price||0)+' GP'));
+ const compare=$('inspectCompare');compare.hidden=true;
+ if(['weapon','armor'].includes(spec.kind)){const old=p.equipment[spec.kind],prev=state.catalog[old]||{};if(old&&old!==name){const k=spec.kind==='weapon'?'damage':'guard';const delta=(spec[k]||0)-(prev[k]||0);compare.textContent='Compared with '+old+'\n'+(k==='damage'?'Base damage':'Damage reduction')+': '+(delta>=0?'+':'')+delta;if(k==='damage'){const bonus=(spec.bonus||0)-(prev.bonus||0);compare.textContent+='\nAttack bonus: '+(bonus>=0?'+':'')+bonus}compare.hidden=false}}
+ const actions=$('inspectActions');actions.replaceChildren();
+ const btn=(label,op,disabled)=>{const b=node('button','',label);b.disabled=disabled;b.onclick=()=>{$('itemInspect').close();mechanic(op,{item:op==='unequip'?spec.kind:name})};actions.append(b)};
+ if(['weapon','armor'].includes(spec.kind)){if(p.equipment[spec.kind]===name)btn('Unequip','unequip',!!c);else btn('Equip','equip',!!c||p.level<(spec.level_required||1))}
+ if(spec.kind==='consumable')btn('Use item','use',false);
+ if(state.catalog[name])btn('Sell · '+Math.floor(spec.price/2)+' GP','sell',!!c||!state.local_merchant||(p.items[name]===1&&Object.values(p.equipment).includes(name)));
+ if(!$('itemInspect').open)$('itemInspect').showModal()
+}
+$('closeInspect').onclick=()=>$('itemInspect').close();
+for(const id of ['inventoryFilter','inventorySort'])$(id).onchange=()=>{if(state)renderBackpack(state.mine.length?state.players[Number($('actor').value)]:null)};
+
 function renderMechanics(){
  const p=state.mine.length?state.players[Number($('actor').value)]:null,c=state.combat;
  $('combatStatus').textContent=c?'Round '+c.battle_round+' · '+c.enemies.filter(e=>e.hp>0).length+' enemies remaining · Party reward '+c.reward+' GP':'No active mechanical encounter';
@@ -211,12 +263,8 @@ function renderMechanics(){
  $('equipmentStatus').textContent=p?'Weapon: '+(p.equipment.weapon||'None')+' · Armor: '+(p.equipment.armor||'None')+' · Gold: '+p.gold:'Claim a character first';
  $('merchantTitle').textContent=state.local_merchant?.name||'No local merchant';$('merchantHint').textContent=state.local_merchant?'Finite local stock · available outside combat':'Explore or ask in the story for a merchant.';
  const inv=$('inventoryItems'),shop=$('shopItems');inv.replaceChildren();shop.replaceChildren();renderExchange(p,c);
+ renderBackpack(p);
  if(!p)return;
- for(const [name,n] of Object.entries(p.items)){if(n<=0)continue;const spec=state.catalog[name],row=document.createElement('fieldset'),legend=document.createElement('legend');legend.textContent=name+' ×'+n+(spec?.rarity?' · '+spec.rarity:'');row.dataset.rarity=spec?.rarity||'Common';row.append(legend,node('div','item-emblem',({weapon:'⚔',armor:'⬟',consumable:'✚',misc:'◇'}[spec?.kind]||'◇')));const desc=document.createElement('p');desc.textContent=describeItem(spec);row.append(desc);
- if(spec?.kind==='weapon'||spec?.kind==='armor')addAction(row,'Equip','equip',{item:name},!!c||p.equipment[spec.kind]===name||p.level<(spec.level_required||1));
- if(spec?.kind==='consumable')addAction(row,'Use','use',{item:name});
- if(spec)addAction(row,'Sell · '+Math.floor(spec.price/2)+' GP','sell',{item:name},!!c||!state.local_merchant||(n===1&&Object.values(p.equipment).includes(name)));
- inv.append(row)}
  for(const [name,spec] of Object.entries(state.shop_catalog)){const row=document.createElement('fieldset'),legend=document.createElement('legend');legend.textContent=name+' · '+spec.stock+' in stock';row.append(legend);const desc=document.createElement('p');desc.textContent=describeItem(spec);row.append(desc);addAction(row,'Buy · '+spec.price+' GP','buy',{item:name},!!c||p.gold<spec.price);shop.append(row)}
 }
 $('startEncounter').onclick=()=>mechanic('encounter',{encounter:Number($('encounterChoice').value)});
