@@ -542,13 +542,42 @@ def art_subject(s,kind,key):
     if kind=='npc' and key.strip():
         return 'Fantasy RPG NPC portrait, '+clean(key,150)
     raise ValueError('Invalid artwork subject')
+ART_FRAMING={
+    'auto':'',
+    'close':'close-up face portrait, entire head visible, comfortable margin around head',
+    'waist':'medium shot, waist-up composition, entire head and torso visible, comfortable margins',
+    'full':'full-body shot, head to toe, both feet visible, entire figure within frame, space around figure',
+    'item':'centered isolated object, entire object visible, generous margins',
+    'wide':'wide establishing shot, subject within surrounding environment, landscape composition'
+}
+ART_STYLES={'auto':'','painted':'painterly fantasy concept art','realistic':'realistic fantasy illustration, natural textures','illustrated':'storybook fantasy illustration, clean shapes','dark':'dark fantasy illustration, atmospheric shadows'}
+def advanced_art_prompt(prompt,kind,options):
+    if options is None:return prompt,None
+    if not isinstance(options,dict):raise ValueError('Invalid artwork options')
+    description=clean(options.get('description',''),500)
+    framing=clean(options.get('framing','auto'),20)
+    style=clean(options.get('style','auto'),20)
+    if framing not in ART_FRAMING or style not in ART_STYLES:raise ValueError('Invalid artwork framing or style')
+    # Replace the stock composition only when explicitly requested; keep subject context.
+    if framing!='auto':
+        for old,new in [('centered head and shoulders, ',''),
+                        ('character portrait','character illustration'),
+                        ('NPC portrait','NPC illustration'),
+                        ('bestiary portrait','bestiary illustration'),
+                        ('Wide cinematic','Cinematic'),
+                        ('Wide atmospheric','Atmospheric'),
+                        ('isolated object, ','')]:
+            prompt=prompt.replace(old,new)
+    parts=[ART_FRAMING[framing],description,ART_STYLES[style],prompt]
+    return ', '.join(x for x in parts if x),framing
 def art_key(prompt): return hashlib.sha256(('v171-calibrated:'+art_config()['quality']+':'+prompt).encode()).hexdigest()
-def generate_art(prompt,destination,wide=False):
+def generate_art(prompt,destination,wide=False,framing=None):
     # Optional local AUTOMATIC1111-compatible API, never remote.
     import base64
     quality=art_config()['quality']
     # Calibration: stay within the manually verified pixel budget for every subject.
-    width,height,steps=(448,320,25) if wide else (384,384,25)
+    if framing and framing!='auto':wide=framing=='wide'
+    width,height,steps=(448,320,25) if wide else (320,448,25) if framing=='full' else (384,384,25)
     payload={'prompt':prompt+', highly detailed, digital painting, no lettering','negative_prompt':'abstract, glitch, distorted, deformed, low quality, blurry, noise, artifact, extra limbs, cropped, text, watermark, logo','width':width,'height':height,'steps':steps,'sampler_name':'Euler a','scheduler':'Automatic','cfg_scale':7,'seed':-1,'batch_size':1,'n_iter':1,'enable_hr':False,'restore_faces':False,'save_images':False,'send_images':True}
     print('ART REQUEST: '+json.dumps(payload,ensure_ascii=True),flush=True)
     started=time.monotonic()
@@ -688,7 +717,7 @@ class Handler(BaseHTTPRequestHandler):
         return True
     def do_GET(self):
         if self.path=='/api/health':
-            if self.allowed(): self.reply(200,{'model':MODEL,'version':'0.17.1','mode':'private-multiplayer'})
+            if self.allowed(): self.reply(200,{'model':MODEL,'version':'0.17.2','mode':'private-multiplayer'})
             return
         if self.path.startswith('/api/live/'):
             if not self.allowed(): return
@@ -763,11 +792,12 @@ class Handler(BaseHTTPRequestHandler):
                             key=str(index)
                         elif self.pid not in s['owners'].values():raise ValueError('Claim a character first')
                         if live_snapshot(s['id']).get('phase')=='awaiting_roll':raise ValueError('Finish or pass the pending roll first')
-                        prompt=art_subject(s,kind,key);digest=art_key(prompt)
+                        prompt,framing=advanced_art_prompt(art_subject(s,kind,key),kind,d.get('advanced'))
+                        digest=art_key(prompt+'|'+str(framing))
                         if d.get('regenerate') is True:digest=hashlib.sha256((digest+secrets.token_hex(16)).encode()).hexdigest()
                         folder=DATA/'art';folder.mkdir(exist_ok=True);path=folder/(digest+'.png')
                         art_state(phase='preparing',error='',kind=kind,started=time.time())
-                        if not path.exists():generate_art(prompt,path,kind in ('scene','battle','location'))
+                        if not path.exists():generate_art(prompt,path,kind in ('scene','battle','location'),framing)
                         art_state(phase='saving')
                         changed=True
                         if kind=='character':s['players'][index]['portrait']=digest
@@ -1343,7 +1373,7 @@ if __name__=='__main__':
         recover_campaign(); sys.exit(0)
     if '--delete-campaign' in sys.argv:
         archive_campaign(); sys.exit(0)
-    print('Loreless Realms v0.17.1 — Local Art Engine')
+    print('Loreless Realms v0.17.2 — Local Art Engine')
     print('Open http://127.0.0.1:8765')
     print('Host access code: '+TOKEN)
     print('Keep this window open. Do not expose port 8765 or Ollama to the public internet.')
