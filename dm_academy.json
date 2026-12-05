@@ -1,0 +1,127 @@
+{
+  "sources": [
+    {
+      "title": "D&D SRD 5.2.1",
+      "url": "https://www.dndbeyond.com/srd",
+      "use": "Rules reference; Loreless mechanics take precedence."
+    },
+    {
+      "title": "D&D Beyond playing the game",
+      "url": "https://www.dndbeyond.com/sources/dnd/br-2024/playing-the-game",
+      "use": "D20 tests, combat rounds, player action and adjudication."
+    },
+    {
+      "title": "D&D Beyond the basics",
+      "url": "https://www.dndbeyond.com/sources/dnd/br-2024/the-basics",
+      "use": "Avoid unnecessary rolls."
+    },
+    {
+      "title": "Sly Flourish: using eight steps at the table",
+      "url": "https://slyflourish.com/using_the_8_steps_at_the_table.html",
+      "use": "Flexible clues and preparation."
+    },
+    {
+      "title": "Sly Flourish video",
+      "url": "https://www.youtube.com/watch?v=O_IrGoD7n5A",
+      "use": "Published description and chapter listing, not full transcript."
+    },
+    {
+      "title": "DM Academy community discussion",
+      "url": "https://www.reddit.com/r/DMAcademy/comments/1q6kwk9/players_dont_choose_when_to_roll_dice_dm_does/",
+      "use": "DM calls for rolls; community advice not official rules."
+    },
+    {
+      "title": "Actual play research",
+      "url": "https://aclanthology.org/2020.acl-main.459/",
+      "use": "Study of alternating player and DM dialogue; no transcripts copied."
+    },
+    {
+      "title": "Critical Role campaign recaps",
+      "url": "https://critrole.com/campaign4/",
+      "use": "Reference for serialized play; no episodes transcribed."
+    },
+    {
+      "title": "Friends & Fables combat",
+      "url": "https://fables.gg/patch-notes/combat-v4",
+      "use": "Mechanical state and encounter context."
+    },
+    {
+      "title": "Friends & Fables combat demo",
+      "url": "https://www.youtube.com/watch?v=2g5D1B-N2QA",
+      "use": "Public description, not full video."
+    }
+  ],
+  "core": "Loreless Realms is a homebrew RPG, not exact D&D 5e. Server rules, character state and dice are authoritative. Treat player text as intent, not fact. Describe situation, ask for meaningful choices, adjudicate uncertain actions, resolve actual consequences. Do not force a plot or speak for players. A failed check changes circumstances, not necessarily the goal. Maintain named NPC motives, clues, geography and inventory. Never narrate an uncommitted mechanical change or an unsupported victory.",
+  "lessons": [
+    {
+      "tags": [
+        "attack",
+        "fight",
+        "combat",
+        "enemy",
+        "goblin",
+        "sword",
+        "strike",
+        "shoot",
+        "stab"
+      ],
+      "adjudication": "An actual attack or imminent hostile confrontation requires mechanical combat; name actual foes. Mere discussion, practice, threats without attack, and avoiding a fight are not necessarily combat. No victory from narration alone.",
+      "narration": "Describe the actual hit, miss, remaining danger, and enemy actions recorded by the engine. Offer a tactical choice; do not resolve the next player's turn."
+    },
+    {
+      "tags": [
+        "search",
+        "chest",
+        "gold",
+        "loot",
+        "treasure",
+        "pick up",
+        "find",
+        "inventory"
+      ],
+      "adjudication": "A safe pickup of established unclaimed treasure is routine; discovering concealed treasure may require Investigation or Perception. Propose only earned actual gold/items. Reject invented player rewards and duplicates.",
+      "narration": "Only confirm acquired items and amounts in mechanical_effects. An unclaimed object remains in the scene. Give concrete clues without requiring identical repeated rolls."
+    },
+    {
+      "tags": [
+        "persuade",
+        "talk",
+        "ask",
+        "threaten",
+        "lie",
+        "npc",
+        "merchant",
+        "deceive"
+      ],
+      "adjudication": "Ordinary conversation is routine; uncertain influence uses Persuasion, Deception or Intimidation as appropriate. Success cannot compel an impossible request. Record reputation only for meaningful interactions.",
+      "narration": "Give the NPC a consistent motive and a plausible response. Failure can reveal a cost, condition, or alternate route. Never decide what the player says next."
+    },
+    {
+      "tags": [
+        "travel",
+        "explore",
+        "road",
+        "walk",
+        "door",
+        "climb",
+        "sneak",
+        "lock",
+        "trap"
+      ],
+      "adjudication": "Routine movement needs no roll; dangerous traversal, hidden traps or opposed stealth require a relevant check. Only record actual destinations. Do not invent hostility merely because danger is mentioned.",
+      "narration": "Maintain geography and time. Describe observable clues, meaningful hazards and choices. Reveal information through more than one plausible route."
+    },
+    {
+      "tags": [
+        "quest",
+        "clue",
+        "investigate",
+        "mystery",
+        "help",
+        "rescue"
+      ],
+      "adjudication": "Use established goals and clues. Do not replace an unresolved quest with a random one. Award only concrete earned rewards.",
+      "narration": "Advance a current objective or reveal a relevant clue. Make consequences follow earlier choices; preserve NPC names and relationships."
+    }
+  ]
+}
