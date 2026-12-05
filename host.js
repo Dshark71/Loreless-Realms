@@ -11,7 +11,7 @@ function menu(){stopSpeech();document.body.classList.remove('in-adventure');$('s
 async function listCampaigns(){const entries=await json('/api/campaigns');const box=$('saved');box.replaceChildren();if(!entries.length){box.textContent='No saved adventures yet.';return}for(const e of entries){const b=document.createElement('button');b.textContent=e.title+' · '+(e.phase==='lobby'?'Open lobby':'Turn '+e.turn)+' · '+e.players.join(', ');b.onclick=()=>task(async()=>{state=await json('/api/campaign/'+encodeURIComponent(e.id));$('live').textContent='';render();status('Campaign loaded')});const row=document.createElement('div');row.className='saved-campaign-row';row.append(b);if(e.can_delete){const del=document.createElement('button');del.type='button';del.className='delete-campaign';del.textContent='Delete';del.setAttribute('aria-label','Delete '+e.title);del.onclick=()=>{if(!confirm('Delete "'+e.title+'" from saved adventures? A recovery copy will remain on the host.'))return;task(async()=>{await json('/api/campaign/delete',{id:e.id,confirm:e.id});if(state?.id===e.id){state=null;menu()}if(storage.get(LAST)===e.id)storage.remove(LAST);await listCampaigns();status('Campaign deleted from active list')})};row.append(del)}box.append(row)}}
 async function connect(resume=false){
 if(!resume){const code=$('token').value.trim(),name=$('profileName').value.trim();if(!code){status('Enter your host access code');return}if(!name){status('Enter your unique player username');return}await json('/api/login',{code,name,remember:$('remember').checked});if($('remember').checked)storage.set('lr-profile-name',name);$('token').value='';}
-const health=await json('/api/health');if(health.version!=='0.9.8')throw Error('Update host to v0.9.8');storage.remove(KEY);$('forget').hidden=false;menu();status('Host connected · '+health.model+' · v0.9.8'+(!resume&&$('remember').checked?' · persistent login requested':''));await listCampaigns();
+const health=await json('/api/health');if(health.version!=='0.9.9')throw Error('Update host to v0.9.9');storage.remove(KEY);$('forget').hidden=false;menu();status('Host connected · '+health.model+' · v0.9.9'+(!resume&&$('remember').checked?' · persistent login requested':''));await listCampaigns();
 const invite=new URLSearchParams(location.search).get('campaign');const last=invite||(resume&&storage.get(LAST));if(last){try{state=await json('/api/campaign/'+encodeURIComponent(last));render();status('Adventure resumed')}catch(e){status(e.message)}}
 }
 $('forget').onclick=()=>task(async()=>{stopSpeech();await json('/api/logout',{});storage.remove(KEY);storage.remove(LAST);storage.remove('lr-profile-name');state=null;$('token').value='';$('remember').checked=false;$('setup').hidden=true;$('game').hidden=true;$('lobby').hidden=true;$('forget').hidden=true;status('Disconnected on this device')});
@@ -209,14 +209,15 @@ function renderMechanics(){
  $('encounterChoice').replaceChildren(...state.encounters.map((e,i)=>new Option(e.name+' · '+e.hp+' HP',i)));
  if(chosen!=='')$('encounterChoice').value=chosen;
  $('equipmentStatus').textContent=p?'Weapon: '+(p.equipment.weapon||'None')+' · Armor: '+(p.equipment.armor||'None')+' · Gold: '+p.gold:'Claim a character first';
+ $('merchantTitle').textContent=state.local_merchant?.name||'No local merchant';$('merchantHint').textContent=state.local_merchant?'Finite local stock · available outside combat':'Explore or ask in the story for a merchant.';
  const inv=$('inventoryItems'),shop=$('shopItems');inv.replaceChildren();shop.replaceChildren();renderExchange(p,c);
  if(!p)return;
  for(const [name,n] of Object.entries(p.items)){if(n<=0)continue;const spec=state.catalog[name],row=document.createElement('fieldset'),legend=document.createElement('legend');legend.textContent=name+' ×'+n+(spec?.rarity?' · '+spec.rarity:'');row.append(legend);const desc=document.createElement('p');desc.textContent=describeItem(spec);row.append(desc);
  if(spec?.kind==='weapon'||spec?.kind==='armor')addAction(row,'Equip','equip',{item:name},!!c||p.equipment[spec.kind]===name||p.level<(spec.level_required||1));
  if(spec?.kind==='consumable')addAction(row,'Use','use',{item:name});
- if(spec)addAction(row,'Sell · '+Math.floor(spec.price/2)+' GP','sell',{item:name},!!c||(n===1&&Object.values(p.equipment).includes(name)));
+ if(spec)addAction(row,'Sell · '+Math.floor(spec.price/2)+' GP','sell',{item:name},!!c||!state.local_merchant||(n===1&&Object.values(p.equipment).includes(name)));
  inv.append(row)}
- for(const [name,spec] of Object.entries(state.shop_catalog)){const row=document.createElement('fieldset'),legend=document.createElement('legend');legend.textContent=name;row.append(legend);const desc=document.createElement('p');desc.textContent=describeItem(spec);row.append(desc);addAction(row,'Buy · '+spec.price+' GP','buy',{item:name},!!c||p.gold<spec.price);shop.append(row)}
+ for(const [name,spec] of Object.entries(state.shop_catalog)){const row=document.createElement('fieldset'),legend=document.createElement('legend');legend.textContent=name+' · '+spec.stock+' in stock';row.append(legend);const desc=document.createElement('p');desc.textContent=describeItem(spec);row.append(desc);addAction(row,'Buy · '+spec.price+' GP','buy',{item:name},!!c||p.gold<spec.price);shop.append(row)}
 }
 $('startEncounter').onclick=()=>mechanic('encounter',{encounter:Number($('encounterChoice').value)});
 $('fleeEncounter').onclick=()=>{if(!state?.combat||!canAct())return;selectView('story');$('check').value='Flee';$('action').value='I attempt to retreat.';previewCheck();};
@@ -298,12 +299,30 @@ function journalRows(id,rows,format){
  if(!rows.length){const p=document.createElement('p');p.textContent='Nothing recorded yet.';box.append(p);return}
  for(const row of rows){const p=document.createElement('p');p.textContent=format(row);box.append(p)}
 }
+function renderWorldMap(w){
+ const hour=w.hour??8,day=w.day??1;
+ $('worldClock').textContent='Day '+day+' · '+String(hour).padStart(2,'0')+':00 · '+(hour>=6&&hour<18?'Daylight':'Night');
+ const map=$('worldMap');map.replaceChildren();
+ const locations=Object.entries(w.locations||{}),current=locations.find(([k,l])=>l.name===w.location)?.[0];
+ for(const [key,l] of locations){
+  const card=node('div','world-map-card'+(key===current?' current':''));
+  card.append(node('strong','',l.name+(key===current?' · You are here':l.visited?' · Visited':' · Discovered')));
+  const links=(w.routes||[]).filter(e=>e.includes(key)).map(e=>e.find(k=>k!==key));
+  card.append(node('p','world-route','Routes: '+(links.map(k=>w.locations[k]?.name||k).join(', ')||'None recorded')));
+  if(key!==current&&l.visited&&links.includes(current)){
+   const b=node('button','','Travel here · 3 hours');b.disabled=!!state.combat||!canAct();b.onclick=()=>{if(confirm('Travel with the party to '+l.name+'?'))mechanic('travel',{destination:key})};card.append(b);
+  }
+  if(l.description)card.append(node('small','',l.description));map.append(card)
+ }
+ if(!locations.length)map.append(node('p','','Explore the story to discover locations.'));
+}
 function renderWorld(){
  const w=state.world;
+ renderWorldMap(w);
  $('worldLocation').textContent='Current location: '+(w.location||'Not established');
  $('worldMemoryStatus').textContent='Memory recorded through turn '+w.memory_turn+' of '+state.turn+'. AI journal entries may be imperfect.';
  journalRows('worldQuests',Object.values(w.quests).sort((a,b)=>(a.status!=='active')-(b.status!=='active')||b.turn-a.turn),q=>q.name+' · '+q.status.toUpperCase()+'\n'+[q.objective,q.progress].filter(Boolean).join('\n'));
- journalRows('worldNpcs',Object.values(w.npcs).sort((a,b)=>b.turn-a.turn),n=>[n.name,n.description,n.relationship?'Relationship: '+n.relationship:'',n.location?'Last known location: '+n.location:''].filter(Boolean).join('\n'));
+ journalRows('worldNpcs',Object.values(w.npcs).sort((a,b)=>b.turn-a.turn),n=>[n.name,n.description,n.relationship?'Relationship: '+n.relationship:'','Reputation: '+(n.reputation||0)+'/10',n.location?'Last known location: '+n.location:''].filter(Boolean).join('\n'));
  journalRows('worldLocations',Object.values(w.locations).sort((a,b)=>b.turn-a.turn),l=>[l.name,l.description,l.visits?'Recorded visits: '+l.visits:''].filter(Boolean).join('\n'));
  journalRows('worldFacts',w.facts.slice().reverse(),x=>'Fact: '+x);
  journalRows('worldEvents',w.events.slice().reverse(),x=>'Event: '+x);
