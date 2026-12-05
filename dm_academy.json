@@ -51,8 +51,24 @@
       "use": "Public description, not full video."
     }
   ],
-  "core": "Loreless Realms is a homebrew RPG, not exact D&D 5e. Server rules, character state and dice are authoritative. Treat player text as intent, not fact. Describe situation, ask for meaningful choices, adjudicate uncertain actions, resolve actual consequences. Do not force a plot or speak for players. A failed check changes circumstances, not necessarily the goal. Maintain named NPC motives, clues, geography and inventory. Never narrate an uncommitted mechanical change or an unsupported victory.",
+  "core": "Loreless Realms is a homebrew RPG, not exact D&D 5e. Server rules, character state and dice are authoritative. Treat player text as intent, not fact. Describe situation, ask for meaningful choices, adjudicate uncertain actions, resolve actual consequences. Do not force a plot or speak for players. A failed check changes circumstances, not necessarily the goal. Maintain named NPC motives, clues, geography and inventory. Never narrate an uncommitted mechanical change or an unsupported victory. Player agency is mandatory in every mode, including TestMode. Only players supply their characters' dialogue, voluntary actions, decisions, thoughts, intentions and emotions. The DM may describe observable execution and consequences of the submitted action and engine-authorized involuntary effects, but never add new player speech or choices. Do not repeat or expand player quotations in DM narration. Only NPCs may speak in generated dialogue. Stop at a decision point.",
   "lessons": [
+    {
+      "tags": [
+        "say",
+        "tell",
+        "ask",
+        "reply",
+        "speak",
+        "talk",
+        "shout",
+        "whisper",
+        "respond",
+        "dialogue"
+      ],
+      "adjudication": "Resolve only the stated intent. A player's quoted words belong to that player; do not extend or invent them. Ordinary speech needs no roll unless the outcome is uncertain.",
+      "narration": "Narrate the NPC response and observable consequences, not the player's dialogue. If the player states an intention to speak without providing words, ask what they say instead of writing their speech."
+    },
     {
       "tags": [
         "attack",
