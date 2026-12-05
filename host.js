@@ -11,7 +11,7 @@ function menu(){stopSpeech();document.body.classList.remove('in-adventure');$('s
 async function listCampaigns(){const entries=await json('/api/campaigns');const box=$('saved');box.replaceChildren();if(!entries.length){box.textContent='No saved adventures yet.';return}for(const e of entries){const b=document.createElement('button');b.textContent=e.title+' · '+(e.phase==='lobby'?'Open lobby':'Turn '+e.turn)+' · '+e.players.join(', ');b.onclick=()=>task(async()=>{state=await json('/api/campaign/'+encodeURIComponent(e.id));$('live').textContent='';render();status('Campaign loaded')});const row=document.createElement('div');row.className='saved-campaign-row';row.append(b);if(e.can_delete){const del=document.createElement('button');del.type='button';del.className='delete-campaign';del.textContent='Delete';del.setAttribute('aria-label','Delete '+e.title);del.onclick=()=>{if(!confirm('Delete "'+e.title+'" for EVERY player? A recovery copy will remain on the host.'))return;task(async()=>{await json('/api/campaign/delete',{id:e.id,confirm:e.id});if(state?.id===e.id){state=null;menu()}if(storage.get(LAST)===e.id)storage.remove(LAST);await listCampaigns();status('Campaign deleted from active list')})};row.append(del)}box.append(row)}}
 async function connect(resume=false){
 if(!resume){const code=$('token').value.trim(),name=$('profileName').value.trim();if(!code){status('Enter your host access code');return}if(!name){status('Enter your unique player username');return}await json('/api/login',{code,name,remember:$('remember').checked});if($('remember').checked)storage.set('lr-profile-name',name);$('token').value='';}
-const health=await json('/api/health');if(health.version!=='0.10.0')throw Error('Update host to v0.10.0');storage.remove(KEY);$('forget').hidden=false;menu();status('Host connected · '+health.model+' · v0.10.0'+(!resume&&$('remember').checked?' · persistent login requested':''));await listCampaigns();
+const health=await json('/api/health');if(health.version!=='0.10.1')throw Error('Update host to v0.10.1');storage.remove(KEY);$('forget').hidden=false;menu();status('Host connected · '+health.model+' · v0.10.1'+(!resume&&$('remember').checked?' · persistent login requested':''));await listCampaigns();
 const invite=new URLSearchParams(location.search).get('campaign');const last=invite||(resume&&storage.get(LAST));if(last){try{state=await json('/api/campaign/'+encodeURIComponent(last));render();status('Adventure resumed')}catch(e){status(e.message)}}
 }
 $('forget').onclick=()=>task(async()=>{stopSpeech();await json('/api/logout',{});storage.remove(KEY);storage.remove(LAST);storage.remove('lr-profile-name');state=null;$('token').value='';$('remember').checked=false;$('setup').hidden=true;$('game').hidden=true;$('lobby').hidden=true;$('forget').hidden=true;status('Disconnected on this device')});
@@ -44,7 +44,7 @@ setInterval(async()=>{
  state=next;render();return;
  }else if(!busy){state.active_player=snapshot.active_player;state.round=snapshot.round}
  renderTurn(snapshot.live||{});
- }catch(e){if(state?.id===cid&&!busy)status(e.message)}
+ }catch(e){if(state?.id===cid&&!busy){if(e.message==='Campaign not found'){state=null;resetDice();menu();await listCampaigns();status('Campaign archived or no longer available.')}else status(e.message)}}
  finally{pollRunning=false}
 },450);
 
@@ -109,7 +109,7 @@ for(const k of attributes)$('stat_'+k).addEventListener('change',()=>{dirty=true
 function checkBonus(p,c){if(c==='Path ability'||c==='Custom spell')return mod(p.attributes[state.paths[p.path].attribute])+2;if(c==='Defend'||c==='Flee')return mod(p.attributes.dexterity);if(c==='Combat attack'||c==='Item power')return mod(p.attributes.strength)+(state.catalog[p.equipment.weapon]?.bonus||0);if(c==='Signature ability')return mod(p.attributes[p.ability_attribute])+2+Math.floor((p.level-1)/4);if(c in skillMap)return mod(p.attributes[skillMap[c]])+(p.skills.includes(c)?2+Math.floor((p.level-1)/4):0);return attributes.includes(c)?mod(p.attributes[c]):0}
 function renderChecks(){
  const p=state.players[Number($('actor').value)],previous=$('check').value;
- const options=['Auto','Unmodified',...(state.combat?['Combat attack','Defend','Flee',...(p?.path?['Path ability',...(p.custom_spell?['Custom spell']:[])]:[]),...(state.catalog[p?.equipment?.weapon]?.power?['Item power']:[])]:[]),...attributes,...Object.keys(skillMap),...(p?.ability?['Signature ability']:[]),'Rest'];
+ const options=['Auto','Unmodified',...(state.combat?['Combat attack','Defend','Flee',...(p?.path&&p.energy>=3?['Path ability',...(p.custom_spell?['Custom spell']:[])]:[]),...(state.catalog[p?.equipment?.weapon]?.power?['Item power']:[])]:[]),...attributes,...Object.keys(skillMap),...(p?.ability&&p.energy>=2?['Signature ability']:[]),...(!state.combat&&p&&p.energy<p.max_energy?['Rest']:[])];
  $('check').replaceChildren(...options.map(c=>new Option(c+(p?' ('+signed(checkBonus(p,c))+')':''),c)));
  if(options.includes(previous))$('check').value=previous;
  const target=$('combatTarget'),old=target.value;const enemies=state.combat?.enemies||[];target.replaceChildren(...enemies.filter(e=>e.hp>0).map(e=>new Option(e.name+' · '+e.hp+'/'+e.max_hp+' HP',e.id)));if(Array.from(target.options).some(e=>e.value===old))target.value=old;$('targetLabel').hidden=!enemies.length;const ally=$('allyTarget'),oldAlly=ally.value;ally.replaceChildren(...state.claimed.map(i=>new Option(state.players[i].name,i)));ally.value=Array.from(ally.options).some(o=>o.value===oldAlly)?oldAlly:String($('actor').value);$('allyLabel').hidden=!state.combat||!['Healer','Bard'].includes(p?.path);
@@ -171,7 +171,7 @@ $('rollDice').onclick=()=>{
  task(async()=>{try{await submitRoll(request)}finally{resetDice()}});
 };
 
-function mechanic(op,extra={}){if(pendingRoll)return;return task(async()=>{if(!state.mine.length)throw Error('Claim your character first');state=await json('/api/mechanics',{id:state.id,revision:state.revision,player:Number($('actor').value),op,...extra});render();status('Action saved')})}
+function mechanic(op,extra={}){if(pendingRoll||currentLive.phase==='awaiting_roll'){status('Finish or pass the requested dice roll first.');return}return task(async()=>{if(!state.mine.length)throw Error('Claim your character first');state=await json('/api/mechanics',{id:state.id,revision:state.revision,player:Number($('actor').value),op,...extra});render();status('Action saved')})}
 function addAction(parent,label,op,extra,disabled=false){const b=document.createElement('button');b.textContent=label;b.disabled=disabled;b.onclick=()=>mechanic(op,extra);parent.append(b)}
 function baseItemDescription(spec){if(!spec)return 'Story item';return spec.kind==='weapon'?'Damage '+spec.damage+' · attack bonus +'+spec.bonus:spec.kind==='armor'?'Damage reduction '+spec.guard:spec.kind==='consumable'?(spec.heal?'Restore '+spec.heal+' HP':'Restore '+spec.energy+' energy'):'Utility item'}
 function describeItem(spec){return baseItemDescription(spec)+(spec?.element_damage?' · '+spec.element+' +'+spec.element_damage+' damage':'')+(spec?.power?' · '+spec.power+' (+'+spec.power_damage+' damage, '+spec.power_cost+' energy)':'')+(spec?.level_required>1?' · Level '+spec.level_required+' required':'')}
@@ -418,7 +418,7 @@ function renderTurn(live){
  state.players.forEach((p,i)=>{const el=node('span','turn-chip'+(i===active?' current':''),p.name+(p.hp<=0?' (down)':!state.claimed.includes(i)?' (unclaimed)':''));order.append(el)});
  if(mine&&$('actor').value!==String(active)&&!busy&&!pendingRoll){$('actor').value=String(active);renderChecks();renderMechanics();renderVisuals()}
  const allowed=canAct()&&!busy&&!pendingRoll;
- $('send').disabled=!allowed;$('passTurn').disabled=!allowed;$('action').disabled=!allowed||waiting;$('check').disabled=!allowed||waiting;$('combatTarget').disabled=!allowed||waiting;$('send').textContent=waiting&&mine?'Open requested dice roll':'Submit action to DM';
+ $('send').disabled=!allowed;$('passTurn').disabled=!allowed;$('action').disabled=!allowed||waiting;$('check').disabled=!allowed||waiting;$('combatTarget').disabled=!allowed||waiting;$('allyTarget').disabled=!allowed||waiting;$('send').textContent=waiting&&mine?'Open requested dice roll':'Submit action to DM';
  $('combatAct').disabled=!allowed||!state.combat;
  $('turnHint').textContent=resolving?'Waiting for the Dungeon Master to finish.':waiting?(mine?'DM requests '+currentLive.check+'. Roll or pass.':'Waiting for '+who+' to roll.'):mine?'You may act or pass.':'Wait for your character’s turn.';
  const show=!!currentLive.phase&&currentLive.turn>=state.turn-(resolving?1:0);
