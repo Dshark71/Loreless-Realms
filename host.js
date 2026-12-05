@@ -11,7 +11,7 @@ function menu(){stopSpeech();document.body.classList.remove('in-adventure');$('s
 async function listCampaigns(){const entries=await json('/api/campaigns');const box=$('saved');box.replaceChildren();if(!entries.length){box.textContent='No saved adventures yet.';return}for(const e of entries){const b=document.createElement('button');b.textContent=e.title;const info=document.createElement('small');info.textContent=(e.phase==='lobby'?'Open lobby':'Turn '+e.turn)+' · '+e.players.join(', ');b.append(info);b.onclick=()=>task(async()=>{state=await json('/api/campaign/'+encodeURIComponent(e.id));$('live').textContent='';render();status('Campaign loaded')});const row=document.createElement('div');row.className='saved-campaign-row';row.append(b);if(e.can_delete){const del=document.createElement('button');del.type='button';del.className='delete-campaign';del.textContent='Delete';del.setAttribute('aria-label','Delete '+e.title);del.onclick=()=>{if(!confirm('Delete "'+e.title+'" for EVERY player? A recovery copy will remain on the host.'))return;task(async()=>{await json('/api/campaign/delete',{id:e.id,confirm:e.id});if(state?.id===e.id){state=null;menu()}if(storage.get(LAST)===e.id)storage.remove(LAST);await listCampaigns();status('Campaign deleted from active list')})};row.append(del)}box.append(row)}}
 async function connect(resume=false){
 if(!resume){const code=$('token').value.trim(),name=$('profileName').value.trim();if(!code){status('Enter your host access code');return}if(!name){status('Enter your unique player username');return}await json('/api/login',{code,name,remember:$('remember').checked});if($('remember').checked)storage.set('lr-profile-name',name);$('token').value='';}
-const health=await json('/api/health');if(health.version!=='0.15.0')throw Error('Update host to v0.15.0');storage.remove(KEY);$('forget').hidden=false;menu();status('Host connected · '+health.model+' · v0.15.0'+(!resume&&$('remember').checked?' · persistent login requested':''));await listCampaigns();
+const health=await json('/api/health');if(health.version!=='0.16.0')throw Error('Update host to v0.16.0');storage.remove(KEY);$('forget').hidden=false;menu();status('Host connected · '+health.model+' · v0.16.0'+(!resume&&$('remember').checked?' · persistent login requested':''));await listCampaigns();
 const invite=new URLSearchParams(location.search).get('campaign');const last=invite||(resume&&storage.get(LAST));if(last){try{state=await json('/api/campaign/'+encodeURIComponent(last));render();status('Adventure resumed')}catch(e){status(e.message)}}
 }
 $('forget').onclick=()=>task(async()=>{stopSpeech();await json('/api/logout',{});storage.remove(KEY);storage.remove(LAST);storage.remove('lr-profile-name');state=null;$('token').value='';$('remember').checked=false;$('setup').hidden=true;$('game').hidden=true;$('lobby').hidden=true;$('forget').hidden=true;status('Disconnected on this device')});
@@ -324,9 +324,16 @@ $('readLatest').onclick=()=>{const e=[...state.log].reverse().find(x=>x.speaker=
 $('stopReading').onclick=stopSpeech;
 $('voiceChoice').onchange=()=>storage.set('lr-voice',$('voiceChoice').value);
 if(speechAvailable){refreshVoices();synth.addEventListener('voiceschanged',refreshVoices)}else{$('speechStatus').textContent='Browser speech synthesis unavailable'}
+let artDiagnosticBusy=false;
+$('checkArtEngine').onclick=async()=>{
+ if(artDiagnosticBusy)return;artDiagnosticBusy=true;$('checkArtEngine').disabled=true;$('artEngineStatus').textContent='Checking the host artwork API…';
+ try{const d=await json('/api/art/status');$('artEngineStatus').textContent=!d.enabled?'Disabled on host. Start with Start-Loreless-Art.bat after setting up the image engine.':!d.reachable?(d.diagnostic||'Engine not reachable'):'Connected · '+d.quality+' quality · '+(d.checkpoint||'Checkpoint not reported')+' · '+d.phase+(d.error?' · Last error: '+d.error:'')}
+ catch(e){$('artEngineStatus').textContent=e.message}
+ finally{artDiagnosticBusy=false;$('checkArtEngine').disabled=false}
+};
 function renderArt(){
  if(artCampaign!==state.id){artCampaign=state.id;artRun++;$('artImage').hidden=true;$('artImage').removeAttribute('src')}
- $('artStatus').textContent=state.art_enabled?'Local art engine enabled; generation may take time.':'Optional art engine not configured. Gameplay and voice still work.';
+ $('artStatus').textContent=state.art_enabled?'Local art enabled · '+state.art_quality+' quality. Check engine connection before generating.':'Optional art engine not configured. Gameplay and voice still work.';
  const kind=$('artKind').value,select=$('artSubject'),previous=select.value;
  $('npcLabel').hidden=kind!=='npc';select.parentElement.hidden=kind==='scene'||kind==='npc';
  const choices=kind==='character'?state.players.flatMap((p,i)=>state.mine.includes(i)?[new Option(p.name,String(i))]:[]):kind==='item'?[...new Set(state.players.flatMap(p=>Object.keys(p.items).filter(k=>p.items[k]>0)))].map(k=>new Option(k,k)):[];
