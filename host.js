@@ -393,3 +393,47 @@ $('oracleSend').onclick=async()=>{
  catch(e){if(state?.id===cid)$('oracleStatus').textContent=e.message}
  finally{oracleBusy=false;if(state?.id===cid)renderOracle()}
 };
+
+
+// Optional standard-mapped Xbox/gamepad navigation. No automatic game actions.
+(()=>{
+ if(!navigator.getGamepads)return;
+ let previous=[],padIndex=-1,last=0,shown=false;
+ const hint=$('controllerHint');
+ const visible=e=>!!e&&!e.closest('[hidden]')&&e.getClientRects().length>0;
+ const scrollable=e=>visible(e)&&e.scrollHeight>e.clientHeight+2;
+ const move=(e,dy)=>{if(dy)e.scrollBy({top:dy,behavior:'instant'})};
+ function frame(now){
+  requestAnimationFrame(frame);
+  const dt=Math.min(40,now-last||16);last=now;
+  if(document.hidden){previous=[];padIndex=-1;return}
+  let pads;try{pads=Array.from(navigator.getGamepads())}catch{return}
+  const pad=pads.find(p=>p&&p.connected&&p.mapping==='standard');
+  if(!pad){if(shown){hint.hidden=true;shown=false}previous=[];padIndex=-1;return}
+  if(!shown){hint.hidden=false;shown=true}
+  const buttons=pad.buttons.map(b=>b.pressed);
+  const fresh=padIndex!==pad.index;
+  const edge=i=>!fresh&&buttons[i]&&!previous[i];
+  const axis=i=>{const v=pad.axes[i]||0;return Math.abs(v)>0.20?Math.sign(v)*(Math.abs(v)-0.20)/0.80:0};
+  const dialog=document.querySelector('dialog[open]');
+  const page=dialog||document.scrollingElement;
+  const active=document.activeElement;
+  const typing=active&&active.matches('input:not([type=checkbox]),textarea,select');
+  const dpad=(buttons[13]?1:0)-(buttons[12]?1:0);
+  if(!typing){
+   move(page,(axis(1)+dpad)*dt*0.72);
+   const nested=dialog||[ $('oracleHistory'),$('storyWindow'),$('log') ].find(scrollable)||page;
+   move(nested,axis(3)*dt*0.85);
+   if(!dialog&&state?.phase==='active'&&visible($('game'))){
+    const tabs=Array.from(document.querySelectorAll('#gameNav [data-view]'));
+    const direction=(edge(5)?1:0)-(edge(4)?1:0);
+    if(direction&&tabs.length){let i=tabs.findIndex(b=>b.dataset.view===activeView);selectView(tabs[(i+direction+tabs.length)%tabs.length].dataset.view)}
+   }
+   // A only rolls an explicitly requested die. It cannot submit or delete anything.
+   const roll=$('rollDice');
+   if(dialog&&edge(0)&&visible(roll)&&!roll.disabled&&pendingRoll)roll.click();
+  }
+  previous=buttons;padIndex=pad.index;
+ }
+ requestAnimationFrame(frame);
+})();
