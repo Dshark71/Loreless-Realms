@@ -11,7 +11,7 @@ function menu(){stopSpeech();document.body.classList.remove('in-adventure');$('s
 async function listCampaigns(){const entries=await json('/api/campaigns');const box=$('saved');box.replaceChildren();if(!entries.length){box.textContent='No saved adventures yet.';return}for(const e of entries){const b=document.createElement('button');b.textContent=e.title;const info=document.createElement('small');info.textContent=(e.phase==='lobby'?'Open lobby':'Turn '+e.turn)+' · '+e.players.join(', ');b.append(info);b.onclick=()=>task(async()=>{state=await json('/api/campaign/'+encodeURIComponent(e.id));$('live').textContent='';render();status('Campaign loaded')});const row=document.createElement('div');row.className='saved-campaign-row';row.append(b);if(e.can_delete){const del=document.createElement('button');del.type='button';del.className='delete-campaign';del.textContent='Delete';del.setAttribute('aria-label','Delete '+e.title);del.onclick=()=>{if(!confirm('Delete "'+e.title+'" for EVERY player? A recovery copy will remain on the host.'))return;task(async()=>{await json('/api/campaign/delete',{id:e.id,confirm:e.id});if(state?.id===e.id){state=null;menu()}if(storage.get(LAST)===e.id)storage.remove(LAST);await listCampaigns();status('Campaign deleted from active list')})};row.append(del)}box.append(row)}}
 async function connect(resume=false){
 if(!resume){const code=$('token').value.trim(),name=$('profileName').value.trim();if(!code){status('Enter your host access code');return}if(!name){status('Enter your unique player username');return}await json('/api/login',{code,name,remember:$('remember').checked});if($('remember').checked)storage.set('lr-profile-name',name);$('token').value='';}
-const health=await json('/api/health');if(health.version!=='0.17.2')throw Error('Update host to v0.17.2');storage.remove(KEY);$('forget').hidden=false;menu();status('Host connected · '+health.model+' · v0.17.2'+(!resume&&$('remember').checked?' · persistent login requested':''));await listCampaigns();
+const health=await json('/api/health');if(health.version!=='0.18.0')throw Error('Update host to v0.18.0');storage.remove(KEY);$('forget').hidden=false;menu();status('Host connected · '+health.model+' · v0.18.0'+(!resume&&$('remember').checked?' · persistent login requested':''));await listCampaigns();
 const invite=new URLSearchParams(location.search).get('campaign');const last=invite||(resume&&storage.get(LAST));if(last){try{state=await json('/api/campaign/'+encodeURIComponent(last));render();status('Adventure resumed')}catch(e){status(e.message)}}
 }
 $('forget').onclick=()=>task(async()=>{stopSpeech();await json('/api/logout',{});storage.remove(KEY);storage.remove(LAST);storage.remove('lr-profile-name');state=null;$('token').value='';$('remember').checked=false;$('setup').hidden=true;$('game').hidden=true;$('lobby').hidden=true;$('forget').hidden=true;status('Disconnected on this device')});
@@ -43,6 +43,7 @@ setInterval(async()=>{
  if(state?.id!==cid||busy||$('game').hidden)return;
  state=next;render();return;
  }else if(!busy){state.active_player=snapshot.active_player;state.round=snapshot.round}
+ state.art_activity=snapshot.art_activity||state.art_activity;renderArtActivity();
  renderTurn(snapshot.live||{});
  }catch(e){if(state?.id===cid&&!busy){if(e.message==='Campaign not found'){state=null;resetDice();menu();await listCampaigns();status('Campaign archived or no longer available.')}else status(e.message)}}
  finally{pollRunning=false}
@@ -331,7 +332,26 @@ $('checkArtEngine').onclick=async()=>{
  catch(e){$('artEngineStatus').textContent=e.message}
  finally{artDiagnosticBusy=false;$('checkArtEngine').disabled=false}
 };
+function artInProgress(){return !!(state?.art_activity?.phase&&state.art_activity.phase!=='idle')}
+function renderArtActivity(){
+ if(!state)return;
+ const a=state.art_activity||{},working=artInProgress(),msg=working?'Artwork engine: '+a.phase+(a.automatic?' · automatic illustration':''):'Artwork engine idle';
+ $('autoArtActivity').textContent=msg;$('artTurnBanner').hidden=!working;$('artTurnBanner').textContent=working?'The artist is working — DM actions temporarily paused.':'';
+ $('saveAutoArtMode').disabled=!state.is_host||working;
+}
+function renderAutoArt(){
+ const cfg=state.auto_art||{mode:'Manual'};
+ $('autoArtMode').value=cfg.mode;$('autoArtMode').disabled=!state.is_host;
+ $('autoArtSummary').textContent=(state.is_host?'Host setting. ':'Only the campaign host can change this. ')+({Manual:'Generate images on demand.',Immersive:'Illustrate missing portraits, discoveries, important NPCs, rare high-tier loot and bosses.',Cinematic:'Immersive plus additional battles and periodic story scenes.'}[cfg.mode]||'')+' One automatic image per turn, with a cooldown.';
+ const q=$('autoArtQueue');q.replaceChildren();
+ if(cfg.error)q.append(node('p','','Last automatic generation error: '+cfg.error+' (retry cooldown: five minutes)'));
+ if(!state.art_enabled)q.append(node('p','','Local artwork engine disabled on host.'));
+ else if(cfg.mode!=='Manual'){const jobs=state.auto_art_pending||[];q.append(node('strong','','Eligible artwork · '+jobs.length+(jobs.length===12?'+':'')));for(const job of jobs)q.append(node('p','combat-event',job.kind.replace('_',' ')+' · '+job.label));if(!jobs.length)q.append(node('small','','No missing illustrations currently eligible.'))}
+ renderArtActivity();
+}
+$('saveAutoArtMode').onclick=()=>task(async()=>{const cid=state.id;const next=await json('/api/art/mode',{id:cid,mode:$('autoArtMode').value});if(state?.id===cid){state=next;render();status('Artwork mode saved')}});
 function renderArt(){
+ renderAutoArt();
  if(artCampaign!==state.id){artCampaign=state.id;artRun++;$('artImage').hidden=true;$('artImage').removeAttribute('src')}
  $('artStatus').textContent=state.art_enabled?'Local art enabled · '+state.art_quality+' quality. Check engine connection before generating.':'Optional art engine not configured. Gameplay and voice still work.';
  const kind=$('artKind').value,select=$('artSubject'),previous=select.value;
@@ -405,7 +425,7 @@ function renderWorld(){
  $('worldLocation').textContent='Current location: '+(w.location||'Not established');
  $('worldMemoryStatus').textContent='Memory recorded through turn '+w.memory_turn+' of '+state.turn+'. AI journal entries may be imperfect.';
  journalRows('worldQuests',Object.values(w.quests).sort((a,b)=>(a.status!=='active')-(b.status!=='active')||b.turn-a.turn),q=>q.name+' · '+q.status.toUpperCase()+'\n'+[q.objective,q.progress].filter(Boolean).join('\n'));
- journalRows('worldNpcs',Object.values(w.npcs).sort((a,b)=>b.turn-a.turn),n=>[n.name,n.description,n.relationship?'Relationship: '+n.relationship:'','Reputation: '+(n.reputation||0)+'/10',n.location?'Last known location: '+n.location:''].filter(Boolean).join('\n'));
+ const npcBox=$('worldNpcs');npcBox.replaceChildren();for(const [key,n] of Object.entries(w.npcs).sort((a,b)=>b[1].turn-a[1].turn)){const card=node('div','character-card');if(state.npc_art?.[key]){const img=artImage(state.npc_art[key],n.name,localSceneArt(n.location||w.location));img.className='atlas-location-art';card.append(img)}card.append(node('p','',[n.name,n.description,n.relationship?'Relationship: '+n.relationship:'','Reputation: '+(n.reputation||0)+'/10',n.location?'Last known location: '+n.location:''].filter(Boolean).join('\n')));npcBox.append(card)}if(!npcBox.children.length)npcBox.append(node('p','','Nothing recorded yet.'));
  journalRows('worldLocations',Object.values(w.locations).sort((a,b)=>b.turn-a.turn),l=>[l.name,l.description,l.visits?'Recorded visits: '+l.visits:''].filter(Boolean).join('\n'));
  journalRows('worldFacts',w.facts.slice().reverse(),x=>'Fact: '+x);
  journalRows('worldEvents',w.events.slice().reverse(),x=>'Event: '+x);
@@ -483,7 +503,7 @@ function enemyFallback(e){
 function renderSceneArt(){
  const location=state.world.location||'Uncharted realm',fallback=localSceneArt(location);
  const current=state.scene_art?.[String(state.turn)],old=Object.entries(state.scene_art||{}).filter(([k,v])=>v.location===location&&Number(k)<=state.turn).sort((a,b)=>Number(b[0])-Number(a[0]))[0]?.[1];
- const record=current?.location===location?current:old;
+ const locationKey=Object.keys(state.world.locations||{}).find(k=>state.world.locations[k].name===location);const locationRecord=state.location_art?.[locationKey]?{key:state.location_art[locationKey],location}:null;const record=current?.location===location?current:old||locationRecord;
  const box=$('sceneArt');box.replaceChildren(artImage(record?.key,record?'Illustration of '+location:'Stylized environment',fallback));
  const caption=node('div','scene-art-caption',location);caption.append(node('small','',record?(current===record?'ILLUSTRATED SCENE':'EARLIER SCENE AT THIS LOCATION'):'ENVIRONMENT ART · BUILT-IN'));box.append(caption);
  $('illustrateScene').disabled=!state.art_enabled||!state.mine.length||sceneArtBusy;
@@ -554,7 +574,7 @@ function renderActiveSettings(){
 }
 $('saveActiveSettings').onclick=()=>task(async()=>{const settings=Object.fromEntries(Object.keys(settingFields).map(k=>[k,k==='chaos'?Number($('active_'+k).value):$('active_'+k).value]));state=await json('/api/campaign/settings',{id:state.id,settings});activeSettingsDirty=false;render();status('Campaign settings saved for next action')});
 function canAct(){
- return !!(state&&state.phase==='active'&&state.active_player!==null&&state.mine.includes(state.active_player)&&!['deciding','narrating','remembering'].includes(currentLive.phase));
+ return !!(state&&state.phase==='active'&&state.active_player!==null&&state.mine.includes(state.active_player)&&!artInProgress()&&!['deciding','narrating','remembering'].includes(currentLive.phase));
 }
 function renderTurn(live){
  if(!state||state.phase!=='active'||$('game').hidden)return;
@@ -569,7 +589,7 @@ function renderTurn(live){
  const allowed=canAct()&&!busy&&!pendingRoll;
  $('send').disabled=!allowed;$('passTurn').disabled=!allowed;$('action').disabled=!allowed||waiting;$('check').disabled=!allowed||waiting;$('combatTarget').disabled=!allowed||waiting;$('allyTarget').disabled=!allowed||waiting;$('send').textContent=waiting&&mine?'Open requested dice roll':'Submit action to DM';
  $('combatAct').disabled=!allowed||!state.combat;
- $('turnHint').textContent=resolving?'Waiting for the Dungeon Master to finish.':waiting?(mine?'DM requests '+currentLive.check+'. Roll or pass.':'Waiting for '+who+' to roll.'):mine?'You may act or pass.':'Wait for your character’s turn.';
+ $('turnHint').textContent=artInProgress()?'Artwork rendering; wait for the artist to finish.':resolving?'Waiting for the Dungeon Master to finish.':waiting?(mine?'DM requests '+currentLive.check+'. Roll or pass.':'Waiting for '+who+' to roll.'):mine?'You may act or pass.':'Wait for your character’s turn.';
  const show=!!currentLive.phase&&currentLive.turn>=state.turn-(resolving?1:0);
  $('sharedLive').hidden=!show;$('storyFeed').hidden=show;
  if(show){
