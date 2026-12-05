@@ -122,11 +122,13 @@ def turn_info(s):
     if next_player is None: next_player=next(iter(eligible),None)
     return next_player
 def advance_turn(s,index):
-    next_cursor=(index+1)%len(s['players'])
+    next_cursor=index+1
     eligible=eligible_players(s)
-    next_player=next((i for i in range(next_cursor,len(s['players'])) if i in eligible),None)
-    if next_cursor==0 or next_player is None: s['round']=s.get('round',1)+1
-    s['turn_cursor']=next_player if next_player is not None else (eligible[0] if eligible else next_cursor)
+    next_player=next((i for i in eligible if i>=next_cursor),None)
+    if next_player is None:
+        s['round']=s.get('round',1)+1
+        next_player=eligible[0] if eligible else 0
+    s['turn_cursor']=next_player
 def normalize(s):
     s.setdefault('turn_cursor',s.get('turn',0)%len(s['players']))
     s.setdefault('round',1+s.get('turn',0)//len(s['players']))
@@ -550,7 +552,7 @@ class Handler(BaseHTTPRequestHandler):
                     if s['phase']!='active' or index is None or d.get('turn')!=s['turn'] or s['owners'].get(str(index))!=self.pid:
                         self.reply(409,{'error':'Only the current player may pass their turn'}); return
                     s['log'].append({'speaker':'System','text':s['players'][index]['name']+' passes their turn.'})
-                    s['turn']+=1; s['revision']+=1; advance_turn(s,index); save(s)
+                    s['turn']+=1; s['revision']+=1; advance_turn(s,index); save(s); clear_live(s['id'])
                     self.reply(200,public(s,self.pid)); return
                 finally: LOCK.release()
             if self.path!='/api/turn': self.reply(404,{'error':'Not found'}); return
