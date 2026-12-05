@@ -8,6 +8,14 @@ ROOT=Path(__file__).resolve().parent
 DATA=ROOT/'private-campaigns'
 DATA.mkdir(exist_ok=True)
 LOCK=threading.Lock()
+LIVE_LOCK=threading.Lock()
+LIVE={}
+def set_live(cid,**fields):
+    with LIVE_LOCK: LIVE.setdefault(cid,{}).update(fields)
+def live_snapshot(cid):
+    with LIVE_LOCK: return dict(LIVE.get(cid,{}))
+def clear_live(cid):
+    with LIVE_LOCK: LIVE.pop(cid,None)
 MODEL=os.getenv('LORELESS_MODEL','qwen3:8b')
 TOKEN_FILE=DATA/'host-token.txt'
 def host_token():
@@ -105,7 +113,23 @@ def inventory_defaults(p):
     sync_inventory(p)
 def sync_inventory(p):
     p['inventory']=[name+(' x'+str(n) if n>1 else '') for name,n in p['items'].items() if n>0]
+def eligible_players(s):
+    return [i for i,p in enumerate(s['players']) if str(i) in s.get('owners',{}) and p.get('hp',0)>0]
+def turn_info(s):
+    eligible=eligible_players(s)
+    cursor=s.get('turn_cursor',s.get('turn',0)%len(s['players']))
+    next_player=next((i for i in range(cursor,len(s['players'])) if i in eligible),None)
+    if next_player is None: next_player=next(iter(eligible),None)
+    return next_player
+def advance_turn(s,index):
+    next_cursor=(index+1)%len(s['players'])
+    eligible=eligible_players(s)
+    next_player=next((i for i in range(next_cursor,len(s['players'])) if i in eligible),None)
+    if next_cursor==0 or next_player is None: s['round']=s.get('round',1)+1
+    s['turn_cursor']=next_player if next_player is not None else (eligible[0] if eligible else next_cursor)
 def normalize(s):
+    s.setdefault('turn_cursor',s.get('turn',0)%len(s['players']))
+    s.setdefault('round',1+s.get('turn',0)//len(s['players']))
     s.setdefault('world',{'location':'', 'locations':{},'npcs':{},'quests':{},'facts':[], 'events':[], 'memory_turn':0})
     s.setdefault('loot_catalog',{})
     s.setdefault('art',{})
@@ -120,6 +144,8 @@ def normalize(s):
     return s
 def public(s,pid):
     result=dict(s)
+    result['active_player']=turn_info(s) if s['phase']=='active' else None
+    result['live_turn']=live_snapshot(s['id'])
     result['catalog']=catalog(s)
     result['encounters']=ENCOUNTERS
     result['shop_catalog']=CATALOG
@@ -285,7 +311,14 @@ class Handler(BaseHTTPRequestHandler):
         return True
     def do_GET(self):
         if self.path=='/api/health':
-            if self.allowed(): self.reply(200,{'model':MODEL,'version':'0.9','mode':'private-multiplayer'})
+            if self.allowed(): self.reply(200,{'model':MODEL,'version':'0.9.1','mode':'private-multiplayer'})
+            return
+        if self.path.startswith('/api/live/'):
+            if not self.allowed(): return
+            try:
+                s=load(self.path.rsplit('/',1)[-1])
+                self.reply(200,{'revision':s['revision'],'turn':s['turn'],'round':s['round'],'active_player':turn_info(s),'live':live_snapshot(s['id'])})
+            except (ValueError,FileNotFoundError): self.reply(404,{'error':'Campaign not found'})
             return
         if self.path=='/api/campaigns':
             if not self.allowed(): return
@@ -509,6 +542,17 @@ class Handler(BaseHTTPRequestHandler):
                         s['chat']=s['chat'][-200:]
                     s['revision']+=1; save(s); self.reply(200,public(s,self.pid)); return
                 finally: LOCK.release()
+            if self.path=='/api/pass':
+                if not LOCK.acquire(blocking=False):
+                    self.reply(409,{'error':'Another action is resolving'}); return
+                try:
+                    s=load(d['id']); index=turn_info(s)
+                    if s['phase']!='active' or index is None or d.get('turn')!=s['turn'] or s['owners'].get(str(index))!=self.pid:
+                        self.reply(409,{'error':'Only the current player may pass their turn'}); return
+                    s['log'].append({'speaker':'System','text':s['players'][index]['name']+' passes their turn.'})
+                    s['turn']+=1; s['revision']+=1; advance_turn(s,index); save(s)
+                    self.reply(200,public(s,self.pid)); return
+                finally: LOCK.release()
             if self.path!='/api/turn': self.reply(404,{'error':'Not found'}); return
             if not LOCK.acquire(blocking=False): self.reply(409,{'error':'Another turn is resolving'}); return
             try:
@@ -520,6 +564,8 @@ class Handler(BaseHTTPRequestHandler):
                 if type(index) is not int or not 0<=index<len(s['players']): raise ValueError('Invalid player')
                 if s['owners'].get(str(index))!=self.pid:
                     self.reply(403,{'error':'Claim this character before acting'}); return
+                if index!=turn_info(s):
+                    self.reply(409,{'error':'It is not your character’s turn'}); return
                 action=clean(d.get('action',''),1000)
                 if not action: raise ValueError('Enter an action')
                 die=secrets.randbelow(20)+1
@@ -561,14 +607,22 @@ class Handler(BaseHTTPRequestHandler):
                         damage=max(1,combat['attack']-armor.get('guard',0)); p['hp']=max(0,p['hp']-damage); effects.append(p['name']+' takes '+str(damage)+' damage from the counterattack.')
                 context={'mechanical_effects':effects,'combat':s['combat'],'title':s['title'],'personality':s['mode'],'party':s['players'],'history':history_context(s),'world_memory':memory_context(s),'settings':settings,'difficulty_threshold':dc,'action':action,'acting_player':p['name'],'d20':die,'check':check,'modifier':bonus,'total':total,'energy_cost':energy_cost,'outcome':outcome}
                 messages=[{'role':'system','content':dm_prompt(settings)},{'role':'user','content':json.dumps(context,ensure_ascii=False)}]
-                self.send_response(200); self.send_header('Content-Type','application/x-ndjson; charset=utf-8'); self.send_header('Cache-Control','no-store'); self.end_headers()
-                def emit(event):
-                    self.wfile.write((json.dumps(event,ensure_ascii=False)+'\n').encode()); self.wfile.flush()
+                roll_event={'type':'roll','value':die,'outcome':outcome,'dc':dc,'bonus':bonus,'total':total,'check':check}
+                set_live(s['id'],turn=s['turn'],player=index,name=p['name'],action=action,roll=roll_event,text='',phase='narrating',error='')
+                connected=True
                 try:
-                    emit({'type':'roll','value':die,'outcome':outcome,'dc':dc,'bonus':bonus,'total':total,'check':check})
+                    self.send_response(200); self.send_header('Content-Type','application/x-ndjson; charset=utf-8'); self.send_header('Cache-Control','no-store'); self.end_headers()
+                except (BrokenPipeError,ConnectionResetError,OSError): connected=False
+                def emit(event):
+                    nonlocal connected
+                    if connected:
+                        try: self.wfile.write((json.dumps(event,ensure_ascii=False)+'\n').encode()); self.wfile.flush()
+                        except (BrokenPipeError,ConnectionResetError,OSError): connected=False
+                try:
+                    emit(roll_event)
                     chunks=[]
                     for part in ollama(messages,settings):
-                        chunks.append(part); emit({'type':'text','text':part})
+                        chunks.append(part); set_live(s['id'],text=''.join(chunks)); emit({'type':'text','text':part})
                     narration=''.join(chunks).strip()
                     if not narration: raise RuntimeError('Empty model response')
                     s['log'] += [{'speaker':p['name'],'text':action},{'speaker':'Dice','text':f'{check}: D20 {die} {bonus:+d} = {total} (target {dc}) — {outcome}'},{'speaker':'Dungeon Master','text':narration}]
@@ -582,21 +636,24 @@ class Handler(BaseHTTPRequestHandler):
                         gain=4*(p['level']-old_level)
                         p['max_hp']+=gain; p['hp']+=gain
                         s['log'].append({'speaker':'System','text':p['name']+' reached level '+str(p['level'])+'! Maximum HP increased by '+str(gain)+'.'})
-                    s['turn']+=1; s['revision']+=1
+                    s['turn']+=1; s['revision']+=1; advance_turn(s,index)
                     # Save the completed turn first, even if the extra model call fails.
                     save(s)
+                    set_live(s['id'],phase='remembering')
                     try:
                         proposal=extract_memory(s,action,narration,effects)
                         merge_memory(s,proposal,s['turn']); s['revision']+=1; save(s)
                     except Exception as e:
                         print('Memory extraction skipped:',str(e)[:200])
+                    clear_live(s['id'])
                     emit({'type':'done','state':public(s,self.pid)})
-                except (BrokenPipeError,ConnectionResetError): return
-                except Exception as e: emit({'type':'error','error':'AI turn failed: '+str(e)})
+                except Exception as e:
+                    set_live(s['id'],phase='error',error='Turn failed; refresh before retrying.')
+                    emit({'type':'error','error':'AI turn failed: '+str(e)})
             finally: LOCK.release()
         except (ValueError,KeyError,TypeError,AttributeError,FileNotFoundError) as e: self.reply(400,{'error':str(e)})
 if __name__=='__main__':
-    print('Loreless Realms v0.9 — immersive adventure interface')
+    print('Loreless Realms v0.9.1 — round-based turns and live party feed')
     print('Open http://127.0.0.1:8765')
     print('Host access code: '+TOKEN)
     print('Keep this window open. Do not expose port 8765 or Ollama to the public internet.')
