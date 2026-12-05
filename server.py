@@ -417,6 +417,9 @@ def normalize(s):
     world_defaults(s)
     s.setdefault('loot_catalog',{})
     s.setdefault('art',{})
+    s.setdefault('scene_art',{})
+    s.setdefault('enemy_art',{})
+    s.setdefault('item_art',{})
     s.setdefault('combat',None)
     normalize_combat(s['combat'])
     for p in s['players']: inventory_defaults(p)
@@ -466,15 +469,22 @@ def art_subject(s,kind,key):
     if kind=='scene':
         entries=[e['text'] for e in s['log'] if e['speaker']=='Dungeon Master']
         if not entries: raise ValueError('Start the adventure first')
-        return 'Cinematic fantasy RPG environment illustration, '+entries[-1][:800]
+        return 'Wide cinematic fantasy environment painting, atmospheric lighting, location: '+s['world']['location']+', scene: '+entries[-1][:650]
+    if kind=='enemy':
+        enemy=next((e for e in (s['combat'] or {}).get('enemies',[]) if e['id']==key),None)
+        if not enemy:raise ValueError('Enemy is no longer in the encounter')
+        return 'Original fantasy RPG bestiary portrait, single creature, '+enemy['name']+', '+enemy['ability']+', '+('formidable boss' if enemy['boss'] else 'hostile creature')+', dramatic atmospheric lighting'
+    if kind=='battle':
+        if not s['combat']:raise ValueError('No active encounter')
+        return 'Wide cinematic fantasy RPG battle scene, environment: '+s['world']['location']+', opponents: '+s['combat']['name']+', atmospheric painted action scene, no lettering'
     if kind=='npc' and key.strip():
         return 'Fantasy RPG NPC portrait, '+clean(key,150)
     raise ValueError('Invalid artwork subject')
 def art_key(prompt): return hashlib.sha256(prompt.encode()).hexdigest()
-def generate_art(prompt,destination):
+def generate_art(prompt,destination,wide=False):
     # Optional local AUTOMATIC1111-compatible API, never remote.
     import base64
-    payload={'prompt':prompt+', digital painting, detailed, no lettering','negative_prompt':'text, watermark, logo','width':512,'height':512,'steps':20,'batch_size':1,'n_iter':1}
+    payload={'prompt':prompt+', digital painting, detailed, no lettering','negative_prompt':'text, watermark, logo','width':768 if wide else 512,'height':448 if wide else 512,'steps':20,'batch_size':1,'n_iter':1}
     req=urllib.request.Request('http://127.0.0.1:7860/sdapi/v1/txt2img',data=json.dumps(payload).encode(),headers={'Content-Type':'application/json'})
     with urllib.request.urlopen(req,timeout=300) as response:
         data=json.loads(response.read(16*1024*1024))
@@ -601,7 +611,7 @@ class Handler(BaseHTTPRequestHandler):
         return True
     def do_GET(self):
         if self.path=='/api/health':
-            if self.allowed(): self.reply(200,{'model':MODEL,'version':'0.13.0','mode':'private-multiplayer'})
+            if self.allowed(): self.reply(200,{'model':MODEL,'version':'0.14.0','mode':'private-multiplayer'})
             return
         if self.path.startswith('/api/live/'):
             if not self.allowed(): return
@@ -675,10 +685,20 @@ class Handler(BaseHTTPRequestHandler):
                         if live_snapshot(s['id']).get('phase')=='awaiting_roll':raise ValueError('Finish or pass the pending roll first')
                         prompt=art_subject(s,kind,key);digest=art_key(prompt)
                         folder=DATA/'art';folder.mkdir(exist_ok=True);path=folder/(digest+'.png')
-                        if not path.exists():generate_art(prompt,path)
-                        if kind=='character':
-                            s['players'][index]['portrait']=digest
-                            s['revision']+=1;save(s)
+                        if not path.exists():generate_art(prompt,path,kind in ('scene','battle'))
+                        changed=True
+                        if kind=='character':s['players'][index]['portrait']=digest
+                        elif kind=='scene':
+                            s['scene_art'][str(s['turn'])]={'key':digest,'location':s['world']['location']}
+                            while len(s['scene_art'])>80:del s['scene_art'][next(iter(s['scene_art']))]
+                        elif kind=='enemy':
+                            enemy=next(e for e in s['combat']['enemies'] if e['id']==key)
+                            s['enemy_art'][enemy['name']]=digest
+                            while len(s['enemy_art'])>100:del s['enemy_art'][next(iter(s['enemy_art']))]
+                        elif kind=='battle':s['combat']['artwork']=digest
+                        elif kind=='item':s['item_art'][key]=digest
+                        else:changed=False
+                        if changed:s['revision']+=1;save(s)
                         self.reply(200,{'url':'/api/art/'+digest,'key':digest});return
                     finally:LOCK.release()
                 except Exception as e:
@@ -1237,7 +1257,7 @@ if __name__=='__main__':
         recover_campaign(); sys.exit(0)
     if '--delete-campaign' in sys.argv:
         archive_campaign(); sys.exit(0)
-    print('Loreless Realms v0.13.0 — Character Gallery')
+    print('Loreless Realms v0.14.0 — Living Scenes')
     print('Open http://127.0.0.1:8765')
     print('Host access code: '+TOKEN)
     print('Keep this window open. Do not expose port 8765 or Ollama to the public internet.')
