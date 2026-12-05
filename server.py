@@ -53,7 +53,7 @@ def write_profiles(rows):
 def profile_name(name):
     if not isinstance(name,str) or not re.fullmatch(r'[A-Za-z0-9_-]{3,24}',name): raise ValueError('Use 3–24 letters, numbers, underscores or hyphens for your player name')
     return name.lower()
-def profile_login(name):
+def profile_login(name, *_legacy_args):
     key=profile_name(name)
     with PROFILE_LOCK:
         rows=profiles()
@@ -417,7 +417,7 @@ class Handler(BaseHTTPRequestHandler):
                 code=d.get('code','')
                 if not isinstance(code,str) or not hmac.compare_digest(code.encode(),TOKEN.encode()):
                     self.reply(401,{'error':'Access code rejected'}); return
-                pid=profile_login(d.get('name',''),d.get('pin',''),'auto' if d.get('create')=='auto' else d.get('create') is True)
+                pid=profile_login(d.get('name',''))
                 self.reply(200,{'remembered':bool(d.get('remember'))},self.cookie(session_for(pid),bool(d.get('remember')))); return
             if self.path=='/api/logout':
                 self.reply(200,{'ok':True},self.cookie('',clear=True)); return
