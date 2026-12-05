@@ -11,7 +11,7 @@ function menu(){stopSpeech();document.body.classList.remove('in-adventure');$('s
 async function listCampaigns(){const entries=await json('/api/campaigns');const box=$('saved');box.replaceChildren();if(!entries.length){box.textContent='No saved adventures yet.';return}for(const e of entries){const b=document.createElement('button');b.textContent=e.title+' · '+(e.phase==='lobby'?'Open lobby':'Turn '+e.turn)+' · '+e.players.join(', ');b.onclick=()=>task(async()=>{state=await json('/api/campaign/'+encodeURIComponent(e.id));$('live').textContent='';render();status('Campaign loaded')});const row=document.createElement('div');row.className='saved-campaign-row';row.append(b);if(e.can_delete){const del=document.createElement('button');del.type='button';del.className='delete-campaign';del.textContent='Delete';del.setAttribute('aria-label','Delete '+e.title);del.onclick=()=>{if(!confirm('Delete "'+e.title+'" for EVERY player? A recovery copy will remain on the host.'))return;task(async()=>{await json('/api/campaign/delete',{id:e.id,confirm:e.id});if(state?.id===e.id){state=null;menu()}if(storage.get(LAST)===e.id)storage.remove(LAST);await listCampaigns();status('Campaign deleted from active list')})};row.append(del)}box.append(row)}}
 async function connect(resume=false){
 if(!resume){const code=$('token').value.trim(),name=$('profileName').value.trim();if(!code){status('Enter your host access code');return}if(!name){status('Enter your unique player username');return}await json('/api/login',{code,name,remember:$('remember').checked});if($('remember').checked)storage.set('lr-profile-name',name);$('token').value='';}
-const health=await json('/api/health');if(health.version!=='0.9.9')throw Error('Update host to v0.9.9');storage.remove(KEY);$('forget').hidden=false;menu();status('Host connected · '+health.model+' · v0.9.9'+(!resume&&$('remember').checked?' · persistent login requested':''));await listCampaigns();
+const health=await json('/api/health');if(health.version!=='0.10.0')throw Error('Update host to v0.10.0');storage.remove(KEY);$('forget').hidden=false;menu();status('Host connected · '+health.model+' · v0.10.0'+(!resume&&$('remember').checked?' · persistent login requested':''));await listCampaigns();
 const invite=new URLSearchParams(location.search).get('campaign');const last=invite||(resume&&storage.get(LAST));if(last){try{state=await json('/api/campaign/'+encodeURIComponent(last));render();status('Adventure resumed')}catch(e){status(e.message)}}
 }
 $('forget').onclick=()=>task(async()=>{stopSpeech();await json('/api/logout',{});storage.remove(KEY);storage.remove(LAST);storage.remove('lr-profile-name');state=null;$('token').value='';$('remember').checked=false;$('setup').hidden=true;$('game').hidden=true;$('lobby').hidden=true;$('forget').hidden=true;status('Disconnected on this device')});
@@ -106,13 +106,13 @@ function readSheet(){return {attributes:Object.fromEntries(attributes.map(k=>[k,
 function previewSheet(){const s=readSheet(),valid=Object.values(s.attributes).sort((a,b)=>a-b).join(',')==='8,10,12,13,14,15';$('statPreview').textContent=(valid?'Valid scores':'Each score must be used once')+' · HP '+(20+2*mod(s.attributes.constitution))+' · Skills '+s.skills.length+'/2';}
 function loadSheet(p){for(const k of attributes)$('stat_'+k).value=p.attributes[k];for(const x of $('skillsEditor').querySelectorAll('input'))x.checked=p.skills.includes(x.value);previewSheet()}
 for(const k of attributes)$('stat_'+k).addEventListener('change',()=>{dirty=true;previewSheet()});
-function checkBonus(p,c){if(c==='Defend'||c==='Flee')return mod(p.attributes.dexterity);if(c==='Combat attack'||c==='Item power')return mod(p.attributes.strength)+(state.catalog[p.equipment.weapon]?.bonus||0);if(c==='Signature ability')return mod(p.attributes[p.ability_attribute])+2+Math.floor((p.level-1)/4);if(c in skillMap)return mod(p.attributes[skillMap[c]])+(p.skills.includes(c)?2+Math.floor((p.level-1)/4):0);return attributes.includes(c)?mod(p.attributes[c]):0}
+function checkBonus(p,c){if(c==='Path ability'||c==='Custom spell')return mod(p.attributes[state.paths[p.path].attribute])+2;if(c==='Defend'||c==='Flee')return mod(p.attributes.dexterity);if(c==='Combat attack'||c==='Item power')return mod(p.attributes.strength)+(state.catalog[p.equipment.weapon]?.bonus||0);if(c==='Signature ability')return mod(p.attributes[p.ability_attribute])+2+Math.floor((p.level-1)/4);if(c in skillMap)return mod(p.attributes[skillMap[c]])+(p.skills.includes(c)?2+Math.floor((p.level-1)/4):0);return attributes.includes(c)?mod(p.attributes[c]):0}
 function renderChecks(){
  const p=state.players[Number($('actor').value)],previous=$('check').value;
- const options=['Auto','Unmodified',...(state.combat?['Combat attack','Defend','Flee',...(state.catalog[p?.equipment?.weapon]?.power?['Item power']:[])]:[]),...attributes,...Object.keys(skillMap),...(p?.ability?['Signature ability']:[]),'Rest'];
+ const options=['Auto','Unmodified',...(state.combat?['Combat attack','Defend','Flee',...(p?.path?['Path ability',...(p.custom_spell?['Custom spell']:[])]:[]),...(state.catalog[p?.equipment?.weapon]?.power?['Item power']:[])]:[]),...attributes,...Object.keys(skillMap),...(p?.ability?['Signature ability']:[]),'Rest'];
  $('check').replaceChildren(...options.map(c=>new Option(c+(p?' ('+signed(checkBonus(p,c))+')':''),c)));
  if(options.includes(previous))$('check').value=previous;
- const target=$('combatTarget'),old=target.value;const enemies=state.combat?.enemies||[];target.replaceChildren(...enemies.filter(e=>e.hp>0).map(e=>new Option(e.name+' · '+e.hp+'/'+e.max_hp+' HP',e.id)));if(Array.from(target.options).some(e=>e.value===old))target.value=old;$('targetLabel').hidden=!enemies.length;
+ const target=$('combatTarget'),old=target.value;const enemies=state.combat?.enemies||[];target.replaceChildren(...enemies.filter(e=>e.hp>0).map(e=>new Option(e.name+' · '+e.hp+'/'+e.max_hp+' HP',e.id)));if(Array.from(target.options).some(e=>e.value===old))target.value=old;$('targetLabel').hidden=!enemies.length;const ally=$('allyTarget'),oldAlly=ally.value;ally.replaceChildren(...state.claimed.map(i=>new Option(state.players[i].name,i)));ally.value=Array.from(ally.options).some(o=>o.value===oldAlly)?oldAlly:String($('actor').value);$('allyLabel').hidden=!state.combat||!['Healer','Bard'].includes(p?.path);
  previewCheck();
 }
 function previewCheck(){const p=state?.players[Number($('actor').value)],c=$('check').value;$('checkPreview').textContent=!p||!state.mine.length?'Claim a character first':c==='Signature ability'?'Uses '+p.ability+'; costs 2 energy':c==='Rest'?'Successful breather restores 3 energy':c==='Auto'?'DM decides whether a roll is necessary':'Suggested check modifier: '+signed(checkBonus(p,c))}
@@ -149,10 +149,10 @@ $('send').onclick=()=>{
  if(currentLive.phase==='awaiting_roll'){
   openRequestedDice({id:state.id,turn:state.turn,player:state.active_player,action:currentLive.action,check:currentLive.check,nonce:currentLive.nonce},currentLive.reason);return;
  }
- const action=$('action').value.trim()||({Defend:'I take a defensive stance.',Flee:'I attempt to retreat.','Combat attack':'I attack the selected enemy.','Item power':'I activate my magical weapon against the selected enemy.'}[$('check').value]||'');if(!action){status('Enter an action first');return}
+ const action=$('action').value.trim()||({Defend:'I take a defensive stance.',Flee:'I attempt to retreat.','Combat attack':'I attack the selected enemy.','Item power':'I activate my magical weapon against the selected enemy.','Path ability':'I use my path ability.','Custom spell':'I cast my custom spell.'}[$('check').value]||'');if(!action){status('Enter an action first');return}
  const player=state.active_player;
  if($('actor').value!==String(player)){$('actor').value=String(player);renderChecks()}
- task(()=>submitRoll({id:state.id,turn:state.turn,player,action,check:$('check').value,target:$('combatTarget').value}));
+ task(()=>submitRoll({id:state.id,turn:state.turn,player,action,check:$('check').value,target:$('combatTarget').value,ally:Number($('allyTarget').value)}));
 };
 $('cancelDice').onclick=()=>{if(!busy){resetDice();renderTurn(currentLive)}};
 $('diceDialog').addEventListener('cancel',e=>{e.preventDefault();if(!busy){resetDice();renderTurn(currentLive)}});
@@ -346,6 +346,19 @@ function meter(label,value,max,kind=''){
  track.append(fill);box.append(head,track);return box;
 }
 function vitals(p){const box=node('div','vitals');box.append(meter('Health',p.hp,p.max_hp),meter('Energy',p.energy,p.max_energy,'energy'));return box}
+function renderProgression(p){
+ const box=$('progressionPanel');box.replaceChildren();if(!p)return;
+ const blocked=!!state.combat;
+ box.append(node('p','','Path: '+(p.path||'Not chosen')+' · Attribute points '+p.attribute_points+' · Talent points '+p.talent_points));
+ const action=(label,op,extra,disabled=false)=>{const b=node('button','',label);b.disabled=blocked||disabled;b.onclick=()=>mechanic(op,extra);box.append(b)};
+ if(!p.path)for(const [name,spec] of Object.entries(state.paths)){const b=node('button','',name+' · '+spec.ability);b.disabled=blocked;b.onclick=()=>{if(confirm('Permanently choose '+name+'?'))mechanic('choose_path',{item:name})};box.append(b)}
+ else box.append(node('p','','Path ability: '+state.paths[p.path].ability+' · 3 energy'));
+ for(const [name,value] of Object.entries(p.attributes))action('Increase '+name+' ('+value+')','attribute',{item:name},p.attribute_points<1||value>=20);
+ box.append(node('h3','','Talent trees'));
+ for(const [name,t] of Object.entries(state.talent_catalog))action(name+(p.talents.includes(name)?' — unlocked':' · Level '+t.level+(t.requires?' · Requires '+t.requires:'')),'talent',{item:name},p.talents.includes(name)||p.talent_points<1||p.level<t.level||!!(t.requires&&!p.talents.includes(t.requires)));
+ if(p.talents.includes('Companion bond')){const n=node('input');n.value=p.companion;n.placeholder='Companion name or species';box.append(n);const b=node('button','','Set companion (+1 attack damage)');b.disabled=blocked;b.onclick=()=>mechanic('companion',{item:n.value});box.append(b)}
+ if(p.path&&p.level>=2){const n=node('input');n.value=p.custom_spell;n.placeholder='Name your custom spell';const e=node('select');e.append(...['burning','poisoned','frozen'].map(x=>new Option(x,x)));e.value=p.custom_effect;box.append(n,e);const b=node('button','','Learn / replace custom spell');b.disabled=blocked;b.onclick=()=>mechanic('learn_spell',{item:n.value,effect:e.value});box.append(b)}
+}
 function renderVisuals(){
  if(!state||state.phase!=='active')return;
  document.body.classList.add('in-adventure');
@@ -364,6 +377,7 @@ function renderVisuals(){
  if(dm){const b=node('button','','🔊 Read aloud');b.type='button';b.onclick=()=>readSpeech(entry.text);card.append(b)}
  feed.append(card);
  }
+ renderProgression(p);
  const cards=$('characterCards');cards.replaceChildren();
  state.players.forEach((p,i)=>{
  const card=node('article','character-card');
@@ -371,7 +385,7 @@ function renderVisuals(){
  const grid=node('div','stat-grid');for(const [k,v] of Object.entries(p.attributes)){const tile=node('div','stat-tile');tile.append(node('small','',k.slice(0,3).toUpperCase()),node('strong','',String(v)),node('small','',signed(mod(v))));grid.append(tile)}card.append(grid,node('p','','Signature: '+(p.ability||'None')),node('p','','Skills: '+(p.skills.join(', ')||'None')),node('p','',p.gold+' GP · '+(p.background||'No background recorded')));cards.append(card)
  });
  const enemy=$('enemyCard');enemy.replaceChildren();
- if(state.combat){const c=state.combat;enemy.append(node('h3','','Battle round '+c.battle_round));for(const e of c.enemies||[]){const card=node('article','character-card');card.append(node('small','',e.hp<=0?'DEFEATED':e.boss?'BOSS':'HOSTILE'),node('h3','',e.name),meter('Enemy health',e.hp,e.max_hp),node('p','','Attack '+e.attack+' · '+e.ability));if(e.hp>0){const b=node('button','','Target & attack');b.disabled=!canAct();b.onclick=()=>{if(!canAct())return;selectView('story');$('check').value='Combat attack';$('combatTarget').value=e.id;$('action').value='I attack '+e.name+'.';previewCheck()};card.append(b)}enemy.append(card)}}
+ if(state.combat){const c=state.combat;enemy.append(node('h3','','Battle round '+c.battle_round));for(const e of c.enemies||[]){const card=node('article','character-card');card.append(node('small','',e.hp<=0?'DEFEATED':e.boss?'BOSS':'HOSTILE'),node('h3','',e.name),meter('Enemy health',e.hp,e.max_hp),node('p','','Attack '+e.attack+' · '+e.ability),node('p','','Status: '+(Object.entries(e.statuses||{}).filter(([k,v])=>v>0).map(([k,v])=>k+' '+v).join(', ')||'None')));if(e.hp>0){const b=node('button','','Target & attack');b.disabled=!canAct();b.onclick=()=>{if(!canAct())return;selectView('story');$('check').value='Combat attack';$('combatTarget').value=e.id;$('action').value='I attack '+e.name+'.';previewCheck()};card.append(b)}enemy.append(card)}}
  $('combatAct').disabled=!state.combat||!p;
 }
 $('combatAct').onclick=()=>{if(!state?.combat||!canAct())return;selectView('story');$('check').value='Combat attack';previewCheck();$('action').focus()};
