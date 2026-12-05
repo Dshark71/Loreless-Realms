@@ -442,6 +442,8 @@ def normalize(s):
     s.setdefault('location_art',{})
     s.setdefault('enemy_art',{})
     s.setdefault('item_art',{})
+    s.setdefault('npc_art',{})
+    s.setdefault('auto_art',{'mode':'Manual','last_turn':-1,'last_time':0,'error':'','failed_until':0})
     s.setdefault('combat',None)
     normalize_combat(s['combat'])
     for p in s['players']: inventory_defaults(p)
@@ -465,6 +467,8 @@ def public(s,pid):
     result['local_merchant']=merchant
     result['shop_catalog']={k:{**CATALOG[k],'stock':n} for k,n in merchant['stock'].items() if k in CATALOG and n>0} if merchant else {}
     result['art_enabled']=art_config()['enabled'];result['art_quality']='calibrated'
+    result['auto_art_pending']=auto_candidates(s)[:12]
+    result['art_activity']=art_state()
     result['mine']=[int(k) for k,v in s['owners'].items() if v==pid]
     result['claimed']=sorted(int(k) for k in s['owners'])
     result['is_host']=s.get('lobby_host')==pid
@@ -539,6 +543,10 @@ def art_subject(s,kind,key):
     if kind=='battle':
         if not s['combat']:raise ValueError('No active encounter')
         return 'Wide cinematic fantasy RPG battle scene, environment: '+s['world']['location']+', opponents: '+s['combat']['name']+', atmospheric painted action scene, no lettering'
+    if kind=='known_npc':
+        n=s['world']['npcs'].get(key)
+        if not n:raise ValueError('Unknown NPC')
+        return 'Fantasy RPG NPC portrait, '+n['name']+', '+n.get('description','')
     if kind=='npc' and key.strip():
         return 'Fantasy RPG NPC portrait, '+clean(key,150)
     raise ValueError('Invalid artwork subject')
@@ -596,6 +604,98 @@ def generate_art(prompt,destination,wide=False,framing=None):
     raw=base64.b64decode(data['images'][0],validate=True)
     if not raw.startswith(b'\x89PNG\r\n\x1a\n') or len(raw)>8*1024*1024: raise ValueError('Invalid generated PNG')
     tmp=destination.with_suffix('.tmp'); tmp.write_bytes(raw); tmp.replace(destination)
+
+def attach_art(s,kind,key,digest):
+    changed=True
+    if kind=='character':s['players'][int(key)]['portrait']=digest
+    elif kind=='scene':
+        s['scene_art'][str(s['turn'])]={'key':digest,'location':s['world']['location']}
+        while len(s['scene_art'])>80:del s['scene_art'][next(iter(s['scene_art']))]
+    elif kind=='location':s['location_art'][key]=digest
+    elif kind=='enemy':
+        enemy=next(e for e in s['combat']['enemies'] if e['id']==key)
+        s['enemy_art'][enemy['name']]=digest
+        while len(s['enemy_art'])>100:del s['enemy_art'][next(iter(s['enemy_art']))]
+    elif kind=='battle':s['combat']['artwork']=digest
+    elif kind=='item':s['item_art'][key]=digest
+    elif kind in ('npc','known_npc'):s['npc_art'][key]=digest
+    else:changed=False
+    return changed
+
+AUTO_MODES=('Manual','Immersive','Cinematic')
+def auto_candidates(s):
+    if s['phase']!='active':return []
+    mode=s['auto_art']['mode']
+    if mode=='Manual':return []
+    out=[]
+    def add(kind,key,label):out.append({'kind':kind,'key':str(key),'label':label})
+    c=s.get('combat')
+    if c:
+        for e in c['enemies']:
+            if e.get('boss') and e['hp']>0 and e['name'] not in s['enemy_art']:add('enemy',e['id'],e['name'])
+        if not c.get('artwork') and (mode=='Cinematic' or any(e.get('boss') for e in c['enemies'])):add('battle','',c['name'])
+        return out
+    for i,p in enumerate(s['players']):
+        if str(i) in s['owners'] and not p.get('portrait'):add('character',i,p['name'])
+    w=s['world'];loc=memory_id(w.get('location',''))
+    if loc and loc in w['locations'] and loc not in s['location_art']:add('location',loc,w['locations'][loc]['name'])
+    specs=catalog(s)
+    names=sorted({name for p in s['players'] for name,n in p['items'].items() if n>0})
+    for name in names:
+        if specs.get(name,{}).get('rarity') in ('Epic','Legendary') and name not in s['item_art']:add('item',name,name)
+    for k,n in w['npcs'].items():
+        if (abs(n.get('reputation',0))>=2 or n.get('relationship')) and k not in s['npc_art']:add('known_npc',k,n['name'])
+    if mode=='Cinematic' and s['turn']%3==0 and str(s['turn']) not in s['scene_art'] and any(e['speaker']=='Dungeon Master' for e in s['log']):add('scene','','Story scene')
+    return out
+
+def auto_art_tick(cid):
+    # One job per eligible campaign turn; global cooldown and shared engine locks.
+    if not art_config()['enabled'] or time.monotonic()-AUTO_LAST[0]<45:return
+    if not ART_LOCK.acquire(blocking=False):return
+    try:
+        if not LOCK.acquire(blocking=False):return
+        try:
+            s=load(cid);cfg=s['auto_art'];now=time.time()
+            if cfg['mode']=='Manual' or cfg['last_turn']==s['turn'] or now<cfg.get('failed_until',0):return
+            if live_snapshot(cid).get('phase') in ('awaiting_roll','deciding','narrating','remembering'):return
+            # Never interrupt a pending roll in another campaign either.
+            with LIVE_LOCK:
+                if any(v.get('phase') in ('awaiting_roll','deciding','narrating','remembering') for v in LIVE.values()):return
+            jobs=auto_candidates(s)
+            if not jobs:return
+            job=jobs[0];kind,key=job['kind'],job['key']
+            cfg['last_turn']=s['turn'];cfg['last_time']=now;cfg['error']='';s['revision']+=1;save(s)
+            AUTO_LAST[0]=time.monotonic()
+            try:
+                prompt=art_subject(s,kind,key);digest=art_key(prompt+'|None')
+                folder=DATA/'art';folder.mkdir(exist_ok=True);path=folder/(digest+'.png')
+                art_state(phase='preparing',error='',kind=kind,automatic=True,campaign=cid,started=now,label=job['label'])
+                if not path.exists():generate_art(prompt,path,kind in ('scene','battle','location'))
+                attach_art(s,kind,key,digest);cfg['error']='';s['revision']+=1;save(s)
+                art_state(phase='idle',error='',automatic=False)
+            except Exception as e:
+                cfg['error']=str(e)[:180];cfg['failed_until']=time.time()+300;s['revision']+=1;save(s)
+                art_state(phase='idle',error=cfg['error'],automatic=False)
+        finally:LOCK.release()
+    finally:ART_LOCK.release()
+AUTO_LAST=[-1000000]
+AUTO_SEEN={}
+AUTO_SEEN_LOCK=threading.Lock()
+def auto_art_seen(cid):
+    with AUTO_SEEN_LOCK:AUTO_SEEN[cid]=time.monotonic()
+def auto_art_worker():
+    while True:
+        time.sleep(5)
+        if not art_config()['enabled']:continue
+        with AUTO_SEEN_LOCK:
+            now=time.monotonic()
+            for cid in list(AUTO_SEEN):
+                if now-AUTO_SEEN[cid]>20:del AUTO_SEEN[cid]
+            ids=list(AUTO_SEEN)
+        for cid in ids:
+            try:auto_art_tick(cid)
+            except Exception as e:print('Automatic artwork skipped:',str(e)[:180],flush=True)
+
 def clean(v,n=100):
     if not isinstance(v,str): raise ValueError('Expected text')
     return v.strip()[:n]
@@ -717,13 +817,14 @@ class Handler(BaseHTTPRequestHandler):
         return True
     def do_GET(self):
         if self.path=='/api/health':
-            if self.allowed(): self.reply(200,{'model':MODEL,'version':'0.17.2','mode':'private-multiplayer'})
+            if self.allowed(): self.reply(200,{'model':MODEL,'version':'0.18.0','mode':'private-multiplayer'})
             return
         if self.path.startswith('/api/live/'):
             if not self.allowed(): return
             try:
                 s=load(self.path.rsplit('/',1)[-1])
-                self.reply(200,{'revision':s['revision'],'turn':s['turn'],'round':s['round'],'active_player':turn_info(s),'live':public_live(s['id'])})
+                auto_art_seen(s['id'])
+                self.reply(200,{'revision':s['revision'],'turn':s['turn'],'round':s['round'],'active_player':turn_info(s),'live':public_live(s['id']),'art_activity':art_state()})
             except (ValueError,FileNotFoundError): self.reply(404,{'error':'Campaign not found'})
             return
         if self.path=='/api/campaigns':
@@ -776,6 +877,16 @@ class Handler(BaseHTTPRequestHandler):
             if self.path=='/api/logout':
                 self.reply(200,{'ok':True},self.cookie('',clear=True)); return
             if not self.allowed(): return
+            if self.path=='/api/art/mode':
+                if not LOCK.acquire(blocking=False):
+                    self.reply(409,{'error':'Wait for the current action or artwork to finish'});return
+                try:
+                    s=load(d['id']);mode=d.get('mode')
+                    if s.get('lobby_host')!=self.pid:raise ValueError('Only the campaign host can change automatic artwork mode')
+                    if mode not in AUTO_MODES:raise ValueError('Invalid artwork mode')
+                    s['auto_art']['mode']=mode;s['auto_art']['error']='';s['revision']+=1;save(s)
+                    self.reply(200,public(s,self.pid));return
+                finally:LOCK.release()
             if self.path=='/api/art':
                 if os.getenv('LORELESS_ART')!='1':
                     self.reply(503,{'error':'Optional local art engine not enabled. Gameplay still works.'}); return
@@ -796,23 +907,10 @@ class Handler(BaseHTTPRequestHandler):
                         digest=art_key(prompt+'|'+str(framing))
                         if d.get('regenerate') is True:digest=hashlib.sha256((digest+secrets.token_hex(16)).encode()).hexdigest()
                         folder=DATA/'art';folder.mkdir(exist_ok=True);path=folder/(digest+'.png')
-                        art_state(phase='preparing',error='',kind=kind,started=time.time())
+                        art_state(phase='preparing',error='',kind=kind,started=time.time(),automatic=False,campaign=s['id'])
                         if not path.exists():generate_art(prompt,path,kind in ('scene','battle','location'),framing)
                         art_state(phase='saving')
-                        changed=True
-                        if kind=='character':s['players'][index]['portrait']=digest
-                        elif kind=='scene':
-                            s['scene_art'][str(s['turn'])]={'key':digest,'location':s['world']['location']}
-                            while len(s['scene_art'])>80:del s['scene_art'][next(iter(s['scene_art']))]
-                        elif kind=='location':s['location_art'][key]=digest
-                        elif kind=='enemy':
-                            enemy=next(e for e in s['combat']['enemies'] if e['id']==key)
-                            s['enemy_art'][enemy['name']]=digest
-                            while len(s['enemy_art'])>100:del s['enemy_art'][next(iter(s['enemy_art']))]
-                        elif kind=='battle':s['combat']['artwork']=digest
-                        elif kind=='item':s['item_art'][key]=digest
-                        else:changed=False
-                        if changed:s['revision']+=1;save(s)
+                        if attach_art(s,kind,key,digest):s['revision']+=1;save(s)
                         art_state(phase='idle',error='')
                         self.reply(200,{'url':'/api/art/'+digest,'key':digest});return
                     finally:LOCK.release()
@@ -1373,12 +1471,13 @@ if __name__=='__main__':
         recover_campaign(); sys.exit(0)
     if '--delete-campaign' in sys.argv:
         archive_campaign(); sys.exit(0)
-    print('Loreless Realms v0.17.2 — Local Art Engine')
+    print('Loreless Realms v0.18.0 — Local Art Engine')
     print('Open http://127.0.0.1:8765')
     print('Host access code: '+TOKEN)
     print('Keep this window open. Do not expose port 8765 or Ollama to the public internet.')
     try:
         with ThreadingHTTPServer(('127.0.0.1',8765),Handler) as server:
+            threading.Thread(target=auto_art_worker,daemon=True,name='LorelessArtWorker').start()
             server.serve_forever()
     except KeyboardInterrupt:
         print('Server stopped. Saved campaigns remain on disk.')
