@@ -11,7 +11,7 @@ function menu(){stopSpeech();document.body.classList.remove('in-adventure');$('s
 async function listCampaigns(){const entries=await json('/api/campaigns');const box=$('saved');box.replaceChildren();if(!entries.length){box.textContent='No saved adventures yet.';return}for(const e of entries){const b=document.createElement('button');b.textContent=e.title;const info=document.createElement('small');info.textContent=(e.phase==='lobby'?'Open lobby':'Turn '+e.turn)+' · '+e.players.join(', ');b.append(info);b.onclick=()=>task(async()=>{state=await json('/api/campaign/'+encodeURIComponent(e.id));$('live').textContent='';render();status('Campaign loaded')});const row=document.createElement('div');row.className='saved-campaign-row';row.append(b);if(e.can_delete){const del=document.createElement('button');del.type='button';del.className='delete-campaign';del.textContent='Delete';del.setAttribute('aria-label','Delete '+e.title);del.onclick=()=>{if(!confirm('Delete "'+e.title+'" for EVERY player? A recovery copy will remain on the host.'))return;task(async()=>{await json('/api/campaign/delete',{id:e.id,confirm:e.id});if(state?.id===e.id){state=null;menu()}if(storage.get(LAST)===e.id)storage.remove(LAST);await listCampaigns();status('Campaign deleted from active list')})};row.append(del)}box.append(row)}}
 async function connect(resume=false){
 if(!resume){const code=$('token').value.trim(),name=$('profileName').value.trim();if(!code){status('Enter your host access code');return}if(!name){status('Enter your unique player username');return}await json('/api/login',{code,name,remember:$('remember').checked});if($('remember').checked)storage.set('lr-profile-name',name);$('token').value='';}
-const health=await json('/api/health');if(health.version!=='0.13.0')throw Error('Update host to v0.13.0');storage.remove(KEY);$('forget').hidden=false;menu();status('Host connected · '+health.model+' · v0.13.0'+(!resume&&$('remember').checked?' · persistent login requested':''));await listCampaigns();
+const health=await json('/api/health');if(health.version!=='0.14.0')throw Error('Update host to v0.14.0');storage.remove(KEY);$('forget').hidden=false;menu();status('Host connected · '+health.model+' · v0.14.0'+(!resume&&$('remember').checked?' · persistent login requested':''));await listCampaigns();
 const invite=new URLSearchParams(location.search).get('campaign');const last=invite||(resume&&storage.get(LAST));if(last){try{state=await json('/api/campaign/'+encodeURIComponent(last));render();status('Adventure resumed')}catch(e){status(e.message)}}
 }
 $('forget').onclick=()=>task(async()=>{stopSpeech();await json('/api/logout',{});storage.remove(KEY);storage.remove(LAST);storage.remove('lr-profile-name');state=null;$('token').value='';$('remember').checked=false;$('setup').hidden=true;$('game').hidden=true;$('lobby').hidden=true;$('forget').hidden=true;status('Disconnected on this device')});
@@ -218,7 +218,7 @@ function itemArtwork(name,spec={}){
  else shape='<path d="M34 39Q28 19 48 14H80Q100 19 94 39L106 103Q64 124 22 103Z" fill="#74573e" stroke="#c39d67" stroke-width="2"/><path d="M34 39Q64 55 94 39M36 46L33 104M92 46L95 104" fill="none" stroke="#b28c5f" stroke-width="3"/><path d="M55 51H73V69H55Z" fill="url(#gold)" stroke="#e2c791"/>';
  const liquid=kind==='consumable'&&/heal|health|life/.test(lower)?'#be4b63':kind==='consumable'&&/energy|mana|tonic/.test(lower)?'#4d9bd6':color;
  const svg='<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><defs><linearGradient id="metal" x1="0" x2="1" y1="0" y2="1"><stop stop-color="#edf0e9"/><stop offset=".45" stop-color="#8094a3"/><stop offset=".55" stop-color="#354959"/><stop offset="1" stop-color="#a5b2b9"/></linearGradient><linearGradient id="gold"><stop stop-color="#f0d99d"/><stop offset=".5" stop-color="#af8148"/><stop offset="1" stop-color="#72502d"/></linearGradient><radialGradient id="gem"><stop stop-color="#f4f4dd"/><stop offset=".35" stop-color="'+liquid+'"/><stop offset="1" stop-color="#24303d"/></radialGradient><radialGradient id="glow"><stop stop-color="'+color+'" stop-opacity=".35"/><stop offset="1" stop-color="'+color+'" stop-opacity="0"/></radialGradient></defs><circle cx="64" cy="64" r="60" fill="url(#glow)"/><circle cx="64" cy="64" r="49" fill="none" stroke="'+color+'" stroke-opacity=".15" stroke-dasharray="3 6"/>'+shape+'</svg>';
- const im=node('img');im.alt='';im.src='data:image/svg+xml,'+encodeURIComponent(svg);return im
+ const im=node('img');im.alt='';const fallback='data:image/svg+xml,'+encodeURIComponent(svg),key=state?.item_art?.[name];im.src=/^[a-f0-9]{64}$/.test(key||'')?'/api/art/'+key:fallback;im.onerror=()=>{im.onerror=null;im.src=fallback};return im
 }
 function renderBackpack(p){
  const inv=$('inventoryItems'),rack=$('equipmentRack');inv.replaceChildren();rack.replaceChildren();
@@ -249,6 +249,7 @@ function inspectItem(name){
  if(['weapon','armor'].includes(spec.kind)){if(p.equipment[spec.kind]===name)btn('Unequip','unequip',!!c);else btn('Equip','equip',!!c||p.level<(spec.level_required||1))}
  if(spec.kind==='consumable')btn('Use item','use',false);
  if(state.catalog[name])btn('Sell · '+Math.floor(spec.price/2)+' GP','sell',!!c||!state.local_merchant||(p.items[name]===1&&Object.values(p.equipment).includes(name)));
+ if(state.art_enabled&&state.mine.length){const art=node('button','','Illustrate item');art.disabled=sceneArtBusy;art.onclick=()=>{$('itemInspect').close();illustrate('item',name)};actions.append(art)}
  if(!$('itemInspect').open)$('itemInspect').showModal()
 }
 $('closeInspect').onclick=()=>$('itemInspect').close();
@@ -428,6 +429,48 @@ async function generatePortrait(index){
  catch(e){if(state?.id===id)$('portraitStatus').textContent=e.message}
  finally{portraitBusy=false}
 }
+
+let sceneArtBusy=false,enemyHpSnapshot=new Map(),enemySnapshotCampaign='',enemySnapshotTurn=-1;
+function artImage(key,alt,fallback){
+ const im=node('img');im.alt=alt;im.src=/^[a-f0-9]{64}$/.test(key||'')?'/api/art/'+key:fallback;im.onerror=()=>{im.onerror=null;if(fallback)im.src=fallback};return im
+}
+function localSceneArt(location,battle=false){
+ const l=String(location||'').toLowerCase(),inside=/inn|tavern|hall|library|archive|dungeon|cavern|cave|ruin|chapel|tower/.test(l),water=/harbor|dock|river|port|lake/.test(l);
+ const sky=battle?'#4b2938':inside?'#3d394c':'#314a69';
+ const terrain=inside?'<path d="M0 360V0H640V360M60 360V110Q60 20 150 20Q240 20 240 110V360M400 360V110Q400 20 490 20Q580 20 580 110V360" stroke="#20232c" stroke-width="36" fill="none"/><path d="M290 360V170Q320 104 350 170V360" fill="#777051" opacity=".6"/><path d="M0 300L320 230 640 300V360H0Z" fill="#1a222a"/>':'<circle cx="460" cy="70" r="36" fill="#e3c8a1"/><path d="M0 230L105 100 170 190 260 70 390 220 480 105 640 210V360H0Z" fill="#293b4d"/><path d="M0 260Q160 190 320 245T640 230V360H0Z" fill="#1b353e"/>'+(water?'<path d="M300 235Q460 275 260 360H430Q510 290 340 235Z" fill="#577c94"/>':'<path d="M300 240Q210 275 280 360H410Q320 290 340 240Z" fill="#6b6555"/>');
+ const svg='<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360"><defs><linearGradient id="s" x2="0" y2="1"><stop stop-color="'+sky+'"/><stop offset="1" stop-color="#101b27"/></linearGradient><radialGradient id="g"><stop stop-color="#d2a16a" stop-opacity=".4"/><stop offset="1" stop-color="#101b27" stop-opacity="0"/></radialGradient></defs><rect width="640" height="360" fill="url(#s)"/>'+terrain+'<ellipse cx="320" cy="200" rx="220" ry="180" fill="url(#g)"/><path d="M0 360V230L45 140 75 245 105 180 135 360ZM640 360V220L590 135 555 245 530 190 500 360Z" fill="#101d24"/></svg>';
+ return 'data:image/svg+xml,'+encodeURIComponent(svg)
+}
+function enemyFallback(e){
+ const c=e.boss?'#d7a45e':'#a77b85';
+ const svg='<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 280 160"><defs><radialGradient id="h"><stop stop-color="'+c+'" stop-opacity=".5"/><stop offset="1" stop-color="#14212b" stop-opacity="0"/></radialGradient></defs><rect width="280" height="160" fill="#14212b"/><circle cx="140" cy="80" r="80" fill="url(#h)"/><path d="M64 160Q65 115 106 103L91 43 120 58 140 40 160 58 189 43 174 103Q215 115 216 160Z" fill="#25343e" stroke="'+c+'" stroke-width="2"/><path d="M111 83L131 90 114 98ZM169 83L149 90 166 98Z" fill="'+c+'"/><path d="M129 120L140 110 151 120" fill="none" stroke="'+c+'" stroke-width="2"/></svg>';
+ return 'data:image/svg+xml,'+encodeURIComponent(svg)
+}
+function renderSceneArt(){
+ const location=state.world.location||'Uncharted realm',fallback=localSceneArt(location);
+ const current=state.scene_art?.[String(state.turn)],old=Object.entries(state.scene_art||{}).filter(([k,v])=>v.location===location&&Number(k)<=state.turn).sort((a,b)=>Number(b[0])-Number(a[0]))[0]?.[1];
+ const record=current?.location===location?current:old;
+ const box=$('sceneArt');box.replaceChildren(artImage(record?.key,record?'Illustration of '+location:'Stylized environment',fallback));
+ const caption=node('div','scene-art-caption',location);caption.append(node('small','',record?(current===record?'ILLUSTRATED SCENE':'EARLIER SCENE AT THIS LOCATION'):'ENVIRONMENT ART · BUILT-IN'));box.append(caption);
+ $('illustrateScene').disabled=!state.art_enabled||!state.mine.length||sceneArtBusy;
+ if(!sceneArtBusy)$('sceneArtStatus').textContent=state.art_enabled?(record?'Artwork saved':'Optional local illustration'):'Local generator not configured';
+ const battle=$('battleArt');battle.hidden=!state.combat;battle.replaceChildren();
+ if(state.combat){battle.append(artImage(state.combat.artwork,'Encounter artwork',localSceneArt(location,true)),node('div','scene-art-caption',state.combat.name))}
+ $('illustrateBattle').disabled=!state.combat||!state.art_enabled||!state.mine.length||sceneArtBusy;
+ const events=$('battleEvents');events.replaceChildren();
+ const recent=state.log.filter(e=>e.speaker==='System'&&/damage|attack|miss|defeat|encounter|combat|critical|frozen|poison|burning|retreat/i.test(e.text)).slice(-6).reverse();
+ for(const e of recent)events.append(node('p','combat-event',e.text));if(!recent.length)events.append(node('p','','No battle events recorded.'));
+}
+async function illustrate(kind,key='',statusId='sceneArtStatus'){
+ if(sceneArtBusy||!state?.art_enabled||!state.mine.length)return;
+ const id=state.id;sceneArtBusy=true;$(statusId).textContent='Generating artwork; DM actions temporarily paused…';$('illustrateScene').disabled=true;$('illustrateBattle').disabled=true;
+ try{await json('/api/art',{id,kind,key});if(state?.id===id){state=await json('/api/campaign/'+id);sceneArtBusy=false;render();$(statusId).textContent='Artwork saved and shared.'}}
+ catch(e){if(state?.id===id)$(statusId).textContent=e.message}
+ finally{sceneArtBusy=false;if(state?.id===id){$('illustrateScene').disabled=!state.art_enabled||!state.mine.length;$('illustrateBattle').disabled=!state.combat||!state.art_enabled||!state.mine.length}}
+}
+$('illustrateScene').onclick=()=>illustrate('scene');
+$('illustrateBattle').onclick=()=>illustrate('battle','','battleArtStatus');
+
 function renderVisuals(){
  if(!state||state.phase!=='active')return;
  document.body.classList.add('in-adventure');
@@ -438,6 +481,7 @@ function renderVisuals(){
  $('sceneTurn').textContent='Chapter in progress · Turn '+state.turn;
  $('heroVitals').replaceChildren();
  if(p){if(/^[a-f0-9]{64}$/.test(p.portrait||'')){const img=node('img','hero-portrait');img.alt='';img.src='/api/art/'+p.portrait;$('heroVitals').append(img)}const identity=node('div','hero-identity');identity.append(node('strong','',p.name+' · Lv '+p.level),node('span','',p.gold+' GP'));$('heroVitals').append(identity,vitals(p))}
+ renderSceneArt();
  const feed=$('storyFeed');feed.replaceChildren();
  for(const entry of state.log.filter(e=>e.speaker==='Dungeon Master').slice(-1)){
  const dm=entry.speaker==='Dungeon Master',system=['Dice','System'].includes(entry.speaker);
@@ -455,7 +499,8 @@ function renderVisuals(){
  const grid=node('div','stat-grid');for(const [k,v] of Object.entries(p.attributes)){const tile=node('div','stat-tile');tile.append(node('small','',k.slice(0,3).toUpperCase()),node('strong','',String(v)),node('small','',signed(mod(v))));grid.append(tile)}card.append(grid,node('p','','Signature: '+(p.ability||'None')),node('p','','Skills: '+(p.skills.join(', ')||'None')),node('p','',p.gold+' GP · '+(p.background||'No background recorded')));const details=node('details');details.append(node('summary','','Character details'),node('p','','Appearance: '+(p.appearance||'Not described')),node('p','','Path: '+(p.path||'Not chosen')),node('p','','Weapon: '+(p.equipment.weapon||'None')),node('p','','Armor: '+(p.equipment.armor||'None')),node('p','','Companion: '+(p.companion||'None')),node('p','','Talents: '+(p.talents.join(', ')||'None')));card.append(details);if(state.mine.includes(i)){const controls=node('div','gallery-actions'),b=node('button','',p.portrait?'Load saved portrait':'Generate character portrait');b.disabled=!state.art_enabled||portraitBusy;b.onclick=()=>generatePortrait(i);controls.append(b);if(!state.art_enabled)controls.append(node('small','','Local image generator not configured.'));card.append(controls)}cards.append(card)
  });
  const enemy=$('enemyCard');enemy.replaceChildren();
- if(state.combat){const c=state.combat;enemy.append(node('h3','','Battle round '+c.battle_round));for(const e of c.enemies||[]){const card=node('article','character-card');card.append(node('small','',e.hp<=0?'DEFEATED':e.boss?'BOSS':'HOSTILE'),node('h3','',e.name),meter('Enemy health',e.hp,e.max_hp),node('p','','Attack '+e.attack+' · '+e.ability),node('p','','Status: '+(Object.entries(e.statuses||{}).filter(([k,v])=>v>0).map(([k,v])=>k+' '+v).join(', ')||'None')));if(e.hp>0){const b=node('button','','Target & attack');b.disabled=!canAct();b.onclick=()=>{if(!canAct())return;selectView('story');$('check').value='Combat attack';$('combatTarget').value=e.id;$('action').value='I attack '+e.name+'.';previewCheck()};card.append(b)}enemy.append(card)}}
+ if(enemySnapshotCampaign!==state.id||!state.combat){enemyHpSnapshot.clear();enemySnapshotCampaign=state.id;enemySnapshotTurn=-1}
+ if(state.combat){const c=state.combat;enemy.append(node('h3','','Battle round '+c.battle_round));for(const e of c.enemies||[]){const card=node('article','character-card'+(e.boss?' boss-card':'')+(e.hp<=0?' defeated-card':''));const ek=e.id+':'+e.name,oldHp=enemyHpSnapshot.get(ek);if(enemySnapshotTurn!==state.turn&&oldHp!==undefined&&oldHp>e.hp)card.classList.add('combat-hit');enemyHpSnapshot.set(ek,e.hp);const portrait=node('div','enemy-art'),img=artImage(state.enemy_art?.[e.name],e.name,enemyFallback(e));if(!state.enemy_art?.[e.name])img.className='fallback-enemy';portrait.append(img);card.append(portrait);if(state.art_enabled&&state.mine.length){const art=node('button','','Illustrate enemy');art.disabled=sceneArtBusy;art.onclick=()=>illustrate('enemy',e.id,'battleArtStatus');card.append(art)}card.append(node('small','',e.hp<=0?'DEFEATED':e.boss?'BOSS':'HOSTILE'),node('h3','',e.name),meter('Enemy health',e.hp,e.max_hp),node('p','','Attack '+e.attack+' · '+e.ability),node('p','','Status: '+(Object.entries(e.statuses||{}).filter(([k,v])=>v>0).map(([k,v])=>k+' '+v).join(', ')||'None')));if(e.hp>0){const b=node('button','','Target & attack');b.disabled=!canAct();b.onclick=()=>{if(!canAct())return;selectView('story');$('check').value='Combat attack';$('combatTarget').value=e.id;$('action').value='I attack '+e.name+'.';previewCheck()};card.append(b)}enemy.append(card)}enemySnapshotTurn=state.turn}
  $('combatAct').disabled=!state.combat||!p;
 }
 $('combatAct').onclick=()=>{if(!state?.combat||!canAct())return;selectView('story');$('check').value='Combat attack';previewCheck();$('action').focus()};
