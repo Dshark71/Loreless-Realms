@@ -168,6 +168,29 @@ def combat_summary(c):
     enemies=c['enemies']
     c.update(name=', '.join(e['name'] for e in enemies),hp=sum(e['hp'] for e in enemies),max_hp=sum(e['max_hp'] for e in enemies),attack=max((e['attack'] for e in enemies if e['hp']>0),default=0),reward=sum(e['reward'] for e in enemies))
     return c
+def enemy_profile(name):
+    words=name.lower()
+    if re.search(r'\b(fire|flame|ember|inferno|magma)\b',words):return 'brute','Frost','Fire'
+    if re.search(r'\b(ice|frost|snow|glacier)\b',words):return 'hunter','Fire','Frost'
+    if re.search(r'\b(clockwork|construct|robot|machine|sentinel)\b',words):return 'guard','Lightning','Poison'
+    if re.search(r'\b(skeleton|undead|zombie|wraith|ghost)\b',words):return 'hunter','Fire','Poison'
+    if re.search(r'\b(mage|wizard|sorcerer|warlock|witch)\b',words):return 'caster','Physical','Arcane'
+    if re.search(r'\b(wolf|assassin|rogue|stalker|spider)\b',words):return 'hunter','',''
+    return 'brute','',''
+def affinity_damage(enemy,amount,element,effects):
+    if not element or amount<=0:return amount
+    if element==enemy.get('weakness'):
+        effects.append(enemy['name']+' is vulnerable to '+element+'!');return (amount*3+1)//2
+    if element==enemy.get('resistance'):
+        effects.append(enemy['name']+' resists '+element+'.');return max(1,amount//2)
+    return amount
+def combat_initiative(s):
+    c=s.get('combat')
+    if not c:return []
+    rolls=c.setdefault('initiative',{})
+    for i in eligible_players(s):
+        if str(i) not in rolls:rolls[str(i)]=secrets.randbelow(20)+1+modifier(s['players'][i]['attributes']['dexterity'])
+    return sorted(eligible_players(s),key=lambda i:(-rolls[str(i)],i))
 def normalize_combat(c):
     if c and 'enemies' not in c:
         c['enemies']=[{k:c[k] for k in ('name','hp','max_hp','attack','reward')}]
@@ -175,6 +198,8 @@ def normalize_combat(c):
         c.setdefault('participants',[]); c.setdefault('acted',[]); c.setdefault('defending',[]); c.setdefault('battle_round',1)
         for i,e in enumerate(c['enemies']):
             e.setdefault('statuses',{});e.setdefault('id',str(i)); e.setdefault('ability','Heavy strike'); e.setdefault('boss',False)
+            tactic,weak,resist=enemy_profile(e['name']);e.setdefault('tactic',tactic);e.setdefault('weakness',weak);e.setdefault('resistance',resist)
+        c.setdefault('initiative',{});c.setdefault('taunts',[]);c.setdefault('exposed',[]);c.setdefault('prepared',{})
         combat_summary(c)
     return c
 def new_encounter(s,names,boss=False):
@@ -183,7 +208,7 @@ def new_encounter(s,names,boss=False):
     for i,name in enumerate(names[:4]):
         elite=boss and i==0
         enemies.append({'id':str(i),'name':name,'hp':hp*(2 if elite else 1),'max_hp':hp*(2 if elite else 1),'attack':attack+(2 if elite else 0),'reward':reward*(2 if elite else 1),'boss':elite,'ability':'Devastating strike' if elite else 'Heavy strike'})
-    return normalize_combat({'enemies':enemies})
+    return normalize_combat({'enemies':enemies,'initiative':{str(i):secrets.randbelow(20)+1+modifier(s['players'][i]['attributes']['dexterity']) for i in eligible_players(s)}})
 def award_xp(p,amount,effects):
     old=p['level']; p['xp']+=amount; p['level']=1+p['xp']//100
     if p['level']>old:
@@ -213,22 +238,33 @@ def combat_round(s,index,effects):
         statuses=enemy.setdefault('statuses',{})
         for status in ('burning','poisoned'):
             if statuses.get(status,0)>0:
-                enemy['hp']=max(0,enemy['hp']-2);statuses[status]-=1;effects.append(enemy['name']+' takes 2 '+status+' damage.')
+                tick=affinity_damage(enemy,2,'Fire' if status=='burning' else 'Poison',effects);enemy['hp']=max(0,enemy['hp']-tick);statuses[status]-=1;effects.append(enemy['name']+' takes '+str(tick)+' '+status+' damage.')
         if enemy['hp']<=0:continue
         if statuses.get('frozen',0)>0:
             statuses['frozen']-=1;effects.append(enemy['name']+' is frozen and loses its attack.');continue
-        target=secrets.choice(eligible); p=s['players'][target]
-        roll=secrets.randbelow(20)+1; armor=catalog(s).get(p['equipment'].get('armor'),{})
-        dc=10+armor.get('guard',0)+(4 if target in c['defending'] else 0)
-        if roll==1 or (roll!=20 and roll<dc):
-            effects.append(enemy['name']+' misses '+p['name']+' (D20 '+str(roll)+').');continue
+        tactic=enemy['tactic']
+        taunts=[i for i in c['taunts'] if i in eligible]
+        if taunts:target=taunts[-1]
+        elif tactic=='hunter':target=min(eligible,key=lambda i:s['players'][i]['hp']/s['players'][i]['max_hp'])
+        elif tactic=='caster':target=max(eligible,key=lambda i:s['players'][i]['energy'])
+        elif tactic=='guard':target=min(eligible,key=lambda i:catalog(s).get(s['players'][i]['equipment'].get('armor'),{}).get('guard',0))
+        else:target=secrets.choice(eligible)
         special=enemy['boss'] and c['battle_round']%3==0
-        damage=max(1,enemy['attack']*(2 if roll==20 or special else 1)-armor.get('guard',0))
-        damage=max(1,damage-(1 if p['path']=='Guardian' else 0)-(1 if 'Resilience' in p['talents'] else 0)-(1 if 'Greater resilience' in p['talents'] else 0))
-        if target in c['defending']:damage=max(1,damage//2)
-        p['hp']=max(0,p['hp']-damage)
-        effects.append(enemy['name']+(' uses '+enemy['ability'] if special else ' attacks')+' '+p['name']+' for '+str(damage)+' damage (D20 '+str(roll)+').')
-    c['acted']=[];c['defending']=[];c['battle_round']+=1;combat_summary(c)
+        targets=eligible if special else [target]
+        if special:effects.append(enemy['name']+' unleashes a sweeping area attack!')
+        for target in targets:
+            p=s['players'][target];roll=secrets.randbelow(20)+1;armor=catalog(s).get(p['equipment'].get('armor'),{})
+            dc=10+armor.get('guard',0)+(4 if target in c['defending'] else 0)
+            if roll==1 or (roll!=20 and roll<dc):
+                effects.append(enemy['name']+' misses '+p['name']+' (D20 '+str(roll)+').');continue
+            power=enemy['attack']+(1 if enemy['boss'] and enemy['hp']*2<=enemy['max_hp'] else 0)
+            damage=max(1,power*(2 if roll==20 else 1)-armor.get('guard',0))
+            if special:damage=max(1,damage*3//4)
+            damage=max(1,damage-(1 if p['path']=='Guardian' else 0)-(1 if 'Resilience' in p['talents'] else 0)-(1 if 'Greater resilience' in p['talents'] else 0))
+            if target in c['defending']:damage=max(1,damage//2)
+            p['hp']=max(0,p['hp']-damage)
+            effects.append(enemy['name']+(' sweeps ' if special else ' attacks ')+p['name']+' for '+str(damage)+' damage (D20 '+str(roll)+').')
+    c['acted']=[];c['defending']=[];c['taunts']=[];c['exposed']=[];c['battle_round']+=1;combat_summary(c)
     if c['hp']==0:finish_encounter(s,c,effects)
     elif not eligible_players(s):
         effects.append('Party defeated. Recover at camp before continuing.');s['combat']=None
@@ -279,6 +315,10 @@ def decide_check(s,p,action,requested):
     if p['energy']<p['max_energy']: allowed.append('Rest')
     if s['combat']: allowed.extend(['Combat attack','Defend','Flee'])
     weapon=catalog(s).get(p['equipment'].get('weapon'),{})
+    if requested in ('Taunt','Expose weakness','Sweep attack','Prepare'):
+        if not s['combat']:raise ValueError('No active encounter')
+        if requested=='Sweep attack' and p['energy']<2:raise ValueError('Sweep attack costs 2 energy')
+        return requested,'Tactical combat action.',{}
     if requested in ('Path ability','Custom spell'):
         if not s['combat'] or not p['path'] or p['energy']<3 or (requested=='Custom spell' and not p['custom_spell']):raise ValueError('Choose a path and have 3 energy; custom spells must be learned')
         return requested,'Class ability requires a combat check.',{}
@@ -346,12 +386,18 @@ def apply_discovery(s,p,plan,effects):
 def eligible_players(s):
     return [i for i,p in enumerate(s['players']) if str(i) in s.get('owners',{}) and p.get('hp',0)>0]
 def turn_info(s):
+    if s.get('combat'):
+        order=combat_initiative(s);remaining=[i for i in order if i not in s['combat']['acted']]
+        return next(iter(remaining or order),None)
     eligible=eligible_players(s)
     cursor=s.get('turn_cursor',s.get('turn',0)%len(s['players']))
     next_player=next((i for i in range(cursor,len(s['players'])) if i in eligible),None)
     if next_player is None: next_player=next(iter(eligible),None)
     return next_player
 def advance_turn(s,index):
+    if s.get('combat'):
+        if not s['combat']['acted']:s['round']=s.get('round',1)+1
+        s['turn_cursor']=turn_info(s) or 0;return
     next_cursor=index+1
     eligible=eligible_players(s)
     next_player=next((i for i in eligible if i>=next_cursor),None)
@@ -453,6 +499,9 @@ def normalize(s):
     s.setdefault('owners',{})
     s.setdefault('chat',[])
     s.setdefault('revision',s.get('turn',0))
+    if s['combat'] and not s['combat']['initiative']:
+        # Preserve legacy active player on first migrated round; deterministic until saved.
+        s['combat']['initiative']={str(i):20-i+modifier(s['players'][i]['attributes']['dexterity']) for i in eligible_players(s)}
     return s
 def public(s,pid):
     result=dict(s)
@@ -460,6 +509,7 @@ def public(s,pid):
     result['paths']=PATHS;result['talent_catalog']=TALENTS
     result['test_mode']=test_mode(s)
     result['active_player']=turn_info(s) if s['phase']=='active' else None
+    result['initiative_order']=combat_initiative(s) if s.get('combat') else []
     result['live_turn']=public_live(s['id'])
     result['catalog']=catalog(s)
     result['encounters']=ENCOUNTERS
@@ -817,7 +867,7 @@ class Handler(BaseHTTPRequestHandler):
         return True
     def do_GET(self):
         if self.path=='/api/health':
-            if self.allowed(): self.reply(200,{'model':MODEL,'version':'0.18.0','mode':'private-multiplayer'})
+            if self.allowed(): self.reply(200,{'model':MODEL,'version':'0.19.0','mode':'private-multiplayer'})
             return
         if self.path.startswith('/api/live/'):
             if not self.allowed(): return
@@ -1291,7 +1341,12 @@ class Handler(BaseHTTPRequestHandler):
                 if not s['combat'] and plan.get('encounter'):
                     s['combat']=dict(plan['encounter']); effects.append('Combat begins: '+s['combat']['name']+'.')
                 combat=normalize_combat(s['combat'])
-                if check in ('Defend','Flee'):
+                if check in ('Taunt','Expose weakness','Sweep attack','Prepare'):
+                    if not combat:raise ValueError('No active encounter')
+                    stat={'Taunt':'charisma','Expose weakness':'wisdom','Sweep attack':'strength','Prepare':'dexterity'}[check]
+                    bonus=modifier(p['attributes'][stat]);energy_cost=2 if check=='Sweep attack' else 0
+                    if p['energy']<energy_cost:raise ValueError('Not enough energy')
+                elif check in ('Defend','Flee'):
                     if not combat: raise ValueError('No active encounter')
                     bonus=modifier(p['attributes']['dexterity'])
                 elif check=='Combat attack':
@@ -1320,13 +1375,29 @@ class Handler(BaseHTTPRequestHandler):
                     # A brief breather is a mechanical energy recovery, not healing or a combat action.
                     if p['energy']>=p['max_energy']: raise ValueError('Energy already full')
                 elif check not in ('Unmodified','No roll'): raise ValueError('Invalid check')
+                if combat and check in ('Combat attack','Signature ability','Item power','Path ability','Custom spell','Sweep attack') and combat['prepared'].pop(str(index),False):
+                    bonus+=3;effects.append(p['name']+' uses prepared attack (+3).')
                 total=None if die is None else die+bonus
                 outcome='routine' if die is None else ('success' if total>=dc else 'complication')
                 if combat:
                     if die==20: outcome='success'
                     elif die==1: outcome='complication'
                     if index not in combat['participants']: combat['participants'].append(index)
-                    if check=='Defend':
+                    if check=='Taunt':
+                        if outcome=='success':combat['taunts'].append(index);combat['defending'].append(index);effects.append(p['name']+' draws enemy attacks and braces.')
+                    elif check=='Prepare':
+                        if outcome=='success':combat['prepared'][str(index)]=True;effects.append(p['name']+' prepares the next offensive check (+3).')
+                    elif check=='Expose weakness':
+                        target=next((e for e in combat['enemies'] if e['hp']>0 and e['id']==plan.get('target')),None)
+                        if outcome=='success' and target:combat['exposed'].append(target['id']);effects.append(target['name']+' is exposed: next hit this round gains 3 damage.')
+                    elif check=='Sweep attack':
+                        if outcome=='success':
+                            for target in combat['enemies']:
+                                if target['hp']<=0:continue
+                                damage=affinity_damage(target,3+max(0,modifier(p['attributes']['strength'])),'Physical',effects)*(2 if die==20 else 1)
+                                if target['id'] in combat['exposed']:damage+=3;combat['exposed'].remove(target['id'])
+                                target['hp']=max(0,target['hp']-damage);effects.append(target['name']+' takes '+str(damage)+' sweep damage.')
+                    elif check=='Defend':
                         if outcome=='success':combat['defending'].append(index);effects.append(p['name']+' takes a defensive stance.')
                     elif check=='Flee':
                         if outcome=='success':
@@ -1347,8 +1418,11 @@ class Handler(BaseHTTPRequestHandler):
                                 effects.append(p['name']+' uses '+(PATHS[p['path']]['ability'] if check=='Path ability' else p['custom_spell'])+'.')
                             damage+=int('Might' in p['talents'])+int('Greater might' in p['talents'])+int(p['path']=='Warrior' and check=='Combat attack')+int(bool(p['companion']))
                             if check=='Item power':damage+=weapon['power_damage'];effects.append(p['name']+' activates '+weapon['power']+'.')
+                            element='Physical' if check in ('Combat attack','Item power') else 'Arcane' if check=='Signature ability' else {'burning':'Fire','poisoned':'Poison','frozen':'Frost'}.get(effect,'Physical')
+                            damage=affinity_damage(target,damage,element,effects)
                             if check in ('Combat attack','Item power') and weapon.get('element_damage',0):
-                                damage+=weapon['element_damage'];effects.append(weapon['element']+' enchantment adds '+str(weapon['element_damage'])+' damage.')
+                                extra=affinity_damage(target,weapon['element_damage'],weapon.get('element',''),effects);damage+=extra;effects.append(weapon['element']+' enchantment adds '+str(extra)+' damage.')
+                            if target['id'] in combat['exposed']:damage+=3;combat['exposed'].remove(target['id']);effects.append('Exposed weakness adds 3 damage.')
                             if die==20:damage*=2;effects.append('Critical hit!')
                             target['hp']=max(0,target['hp']-damage);effects.append(target['name']+' takes '+str(damage)+' damage.')
                             if target['hp']==0:effects.append(target['name']+' is defeated.')
@@ -1471,7 +1545,7 @@ if __name__=='__main__':
         recover_campaign(); sys.exit(0)
     if '--delete-campaign' in sys.argv:
         archive_campaign(); sys.exit(0)
-    print('Loreless Realms v0.18.0 — Local Art Engine')
+    print('Loreless Realms v0.19.0 — Local Art Engine')
     print('Open http://127.0.0.1:8765')
     print('Host access code: '+TOKEN)
     print('Keep this window open. Do not expose port 8765 or Ollama to the public internet.')
