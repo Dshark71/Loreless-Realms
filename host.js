@@ -11,7 +11,7 @@ function menu(){stopSpeech();document.body.classList.remove('in-adventure');$('s
 async function listCampaigns(){const entries=await json('/api/campaigns');const box=$('saved');box.replaceChildren();if(!entries.length){box.textContent='No saved adventures yet.';return}for(const e of entries){const b=document.createElement('button');b.textContent=e.title+' · '+(e.phase==='lobby'?'Open lobby':'Turn '+e.turn)+' · '+e.players.join(', ');b.onclick=()=>task(async()=>{state=await json('/api/campaign/'+encodeURIComponent(e.id));$('live').textContent='';render();status('Campaign loaded')});const row=document.createElement('div');row.className='saved-campaign-row';row.append(b);if(e.can_delete){const del=document.createElement('button');del.type='button';del.className='delete-campaign';del.textContent='Delete';del.setAttribute('aria-label','Delete '+e.title);del.onclick=()=>{if(!confirm('Delete "'+e.title+'" from saved adventures? A recovery copy will remain on the host.'))return;task(async()=>{await json('/api/campaign/delete',{id:e.id,confirm:e.id});if(state?.id===e.id){state=null;menu()}if(storage.get(LAST)===e.id)storage.remove(LAST);await listCampaigns();status('Campaign deleted from active list')})};row.append(del)}box.append(row)}}
 async function connect(resume=false){
 if(!resume){const code=$('token').value.trim(),name=$('profileName').value.trim();if(!code){status('Enter your host access code');return}if(!name){status('Enter your unique player username');return}await json('/api/login',{code,name,remember:$('remember').checked});if($('remember').checked)storage.set('lr-profile-name',name);$('token').value='';}
-const health=await json('/api/health');if(health.version!=='0.9.7')throw Error('Update host to v0.9.7');storage.remove(KEY);$('forget').hidden=false;menu();status('Host connected · '+health.model+' · v0.9.7'+(!resume&&$('remember').checked?' · persistent login requested':''));await listCampaigns();
+const health=await json('/api/health');if(health.version!=='0.9.8')throw Error('Update host to v0.9.8');storage.remove(KEY);$('forget').hidden=false;menu();status('Host connected · '+health.model+' · v0.9.8'+(!resume&&$('remember').checked?' · persistent login requested':''));await listCampaigns();
 const invite=new URLSearchParams(location.search).get('campaign');const last=invite||(resume&&storage.get(LAST));if(last){try{state=await json('/api/campaign/'+encodeURIComponent(last));render();status('Adventure resumed')}catch(e){status(e.message)}}
 }
 $('forget').onclick=()=>task(async()=>{stopSpeech();await json('/api/logout',{});storage.remove(KEY);storage.remove(LAST);storage.remove('lr-profile-name');state=null;$('token').value='';$('remember').checked=false;$('setup').hidden=true;$('game').hidden=true;$('lobby').hidden=true;$('forget').hidden=true;status('Disconnected on this device')});
@@ -106,10 +106,10 @@ function readSheet(){return {attributes:Object.fromEntries(attributes.map(k=>[k,
 function previewSheet(){const s=readSheet(),valid=Object.values(s.attributes).sort((a,b)=>a-b).join(',')==='8,10,12,13,14,15';$('statPreview').textContent=(valid?'Valid scores':'Each score must be used once')+' · HP '+(20+2*mod(s.attributes.constitution))+' · Skills '+s.skills.length+'/2';}
 function loadSheet(p){for(const k of attributes)$('stat_'+k).value=p.attributes[k];for(const x of $('skillsEditor').querySelectorAll('input'))x.checked=p.skills.includes(x.value);previewSheet()}
 for(const k of attributes)$('stat_'+k).addEventListener('change',()=>{dirty=true;previewSheet()});
-function checkBonus(p,c){if(c==='Defend'||c==='Flee')return mod(p.attributes.dexterity);if(c==='Combat attack')return mod(p.attributes.strength)+(state.catalog[p.equipment.weapon]?.bonus||0);if(c==='Signature ability')return mod(p.attributes[p.ability_attribute])+2+Math.floor((p.level-1)/4);if(c in skillMap)return mod(p.attributes[skillMap[c]])+(p.skills.includes(c)?2+Math.floor((p.level-1)/4):0);return attributes.includes(c)?mod(p.attributes[c]):0}
+function checkBonus(p,c){if(c==='Defend'||c==='Flee')return mod(p.attributes.dexterity);if(c==='Combat attack'||c==='Item power')return mod(p.attributes.strength)+(state.catalog[p.equipment.weapon]?.bonus||0);if(c==='Signature ability')return mod(p.attributes[p.ability_attribute])+2+Math.floor((p.level-1)/4);if(c in skillMap)return mod(p.attributes[skillMap[c]])+(p.skills.includes(c)?2+Math.floor((p.level-1)/4):0);return attributes.includes(c)?mod(p.attributes[c]):0}
 function renderChecks(){
  const p=state.players[Number($('actor').value)],previous=$('check').value;
- const options=['Auto','Unmodified',...(state.combat?['Combat attack','Defend','Flee']:[]),...attributes,...Object.keys(skillMap),...(p?.ability?['Signature ability']:[]),'Rest'];
+ const options=['Auto','Unmodified',...(state.combat?['Combat attack','Defend','Flee',...(state.catalog[p?.equipment?.weapon]?.power?['Item power']:[])]:[]),...attributes,...Object.keys(skillMap),...(p?.ability?['Signature ability']:[]),'Rest'];
  $('check').replaceChildren(...options.map(c=>new Option(c+(p?' ('+signed(checkBonus(p,c))+')':''),c)));
  if(options.includes(previous))$('check').value=previous;
  const target=$('combatTarget'),old=target.value;const enemies=state.combat?.enemies||[];target.replaceChildren(...enemies.filter(e=>e.hp>0).map(e=>new Option(e.name+' · '+e.hp+'/'+e.max_hp+' HP',e.id)));if(Array.from(target.options).some(e=>e.value===old))target.value=old;$('targetLabel').hidden=!enemies.length;
@@ -149,7 +149,7 @@ $('send').onclick=()=>{
  if(currentLive.phase==='awaiting_roll'){
   openRequestedDice({id:state.id,turn:state.turn,player:state.active_player,action:currentLive.action,check:currentLive.check,nonce:currentLive.nonce},currentLive.reason);return;
  }
- const action=$('action').value.trim()||({Defend:'I take a defensive stance.',Flee:'I attempt to retreat.','Combat attack':'I attack the selected enemy.'}[$('check').value]||'');if(!action){status('Enter an action first');return}
+ const action=$('action').value.trim()||({Defend:'I take a defensive stance.',Flee:'I attempt to retreat.','Combat attack':'I attack the selected enemy.','Item power':'I activate my magical weapon against the selected enemy.'}[$('check').value]||'');if(!action){status('Enter an action first');return}
  const player=state.active_player;
  if($('actor').value!==String(player)){$('actor').value=String(player);renderChecks()}
  task(()=>submitRoll({id:state.id,turn:state.turn,player,action,check:$('check').value,target:$('combatTarget').value}));
@@ -173,7 +173,35 @@ $('rollDice').onclick=()=>{
 
 function mechanic(op,extra={}){if(pendingRoll)return;return task(async()=>{if(!state.mine.length)throw Error('Claim your character first');state=await json('/api/mechanics',{id:state.id,revision:state.revision,player:Number($('actor').value),op,...extra});render();status('Action saved')})}
 function addAction(parent,label,op,extra,disabled=false){const b=document.createElement('button');b.textContent=label;b.disabled=disabled;b.onclick=()=>mechanic(op,extra);parent.append(b)}
-function describeItem(spec){if(!spec)return 'Story item';return spec.kind==='weapon'?'Damage '+spec.damage+' · attack bonus +'+spec.bonus:spec.kind==='armor'?'Damage reduction '+spec.guard:spec.kind==='consumable'?(spec.heal?'Restore '+spec.heal+' HP':'Restore '+spec.energy+' energy'):'Utility item'}
+function baseItemDescription(spec){if(!spec)return 'Story item';return spec.kind==='weapon'?'Damage '+spec.damage+' · attack bonus +'+spec.bonus:spec.kind==='armor'?'Damage reduction '+spec.guard:spec.kind==='consumable'?(spec.heal?'Restore '+spec.heal+' HP':'Restore '+spec.energy+' energy'):'Utility item'}
+function describeItem(spec){return baseItemDescription(spec)+(spec?.element_damage?' · '+spec.element+' +'+spec.element_damage+' damage':'')+(spec?.power?' · '+spec.power+' (+'+spec.power_damage+' damage, '+spec.power_cost+' energy)':'')+(spec?.level_required>1?' · Level '+spec.level_required+' required':'')}
+function renderExchange(p,c){
+ const box=$('tradePanel');box.replaceChildren();if(!p)return;
+ const index=Number($('actor').value),targets=state.claimed.filter(i=>i!==index);
+ const recipient=node('select');recipient.append(...targets.map(i=>new Option(state.players[i].name,i)));
+ const items=node('select');items.append(...Object.entries(p.items).filter(([k,n])=>n>0).map(([k,n])=>new Option(k+' ×'+n,k)));
+ const qty=node('input');qty.type='number';qty.min='1';qty.value='1';qty.setAttribute('aria-label','Quantity');
+ const price=node('input');price.type='number';price.min='0';price.value='10';price.setAttribute('aria-label','Trade price in gold');
+ const field=(label,el)=>{const l=node('label','',label);l.append(el);box.append(l)};
+ field('Recipient',recipient);field('Item',items);field('Quantity / gold amount',qty);field('Offer price (GP)',price);
+ const action=(label,op,extra,disabled=false)=>{const b=node('button','',label);b.disabled=!!c||disabled;b.onclick=()=>{if(confirm(label+'?'))mechanic(op,extra())};box.append(b)};
+ const values=()=>({item:items.value,target:Number(recipient.value),quantity:Number(qty.value),price:Number(price.value)});
+ action('Give item','gift',values,!targets.length||!items.options.length);
+ action('Give gold','gift_gold',values,!targets.length);
+ action('Offer item for gold','offer',values,!targets.length||!items.options.length);
+ action('Drop item here','drop',values,!items.options.length);
+ box.append(node('h3','','Trade offers'));
+ for(const o of state.trade_offers||[]){
+  if(o.seller!==index&&o.buyer!==index)continue;
+  box.append(node('p','',state.players[o.seller].name+' → '+state.players[o.buyer].name+': '+o.quantity+' × '+o.item+' for '+o.price+' GP'));
+  if(o.buyer===index){action('Accept offer','accept_trade',()=>({offer:o.id}));action('Decline offer','decline_trade',()=>({offer:o.id}))}
+  if(o.seller===index)action('Cancel offer','cancel_trade',()=>({offer:o.id}));
+ }
+ box.append(node('h3','','Items on the ground'));
+ for(const [item,n] of Object.entries(state.dropped_items?.[state.world.location||'Unmapped location']||{})){
+  box.append(node('p','',item+' ×'+n));action('Pick up one '+item,'pickup',()=>({item,quantity:1}));
+ }
+}
 function renderMechanics(){
  const p=state.mine.length?state.players[Number($('actor').value)]:null,c=state.combat;
  $('combatStatus').textContent=c?'Round '+c.battle_round+' · '+c.enemies.filter(e=>e.hp>0).length+' enemies remaining · Party reward '+c.reward+' GP':'No active mechanical encounter';
@@ -181,10 +209,10 @@ function renderMechanics(){
  $('encounterChoice').replaceChildren(...state.encounters.map((e,i)=>new Option(e.name+' · '+e.hp+' HP',i)));
  if(chosen!=='')$('encounterChoice').value=chosen;
  $('equipmentStatus').textContent=p?'Weapon: '+(p.equipment.weapon||'None')+' · Armor: '+(p.equipment.armor||'None')+' · Gold: '+p.gold:'Claim a character first';
- const inv=$('inventoryItems'),shop=$('shopItems');inv.replaceChildren();shop.replaceChildren();
+ const inv=$('inventoryItems'),shop=$('shopItems');inv.replaceChildren();shop.replaceChildren();renderExchange(p,c);
  if(!p)return;
  for(const [name,n] of Object.entries(p.items)){if(n<=0)continue;const spec=state.catalog[name],row=document.createElement('fieldset'),legend=document.createElement('legend');legend.textContent=name+' ×'+n+(spec?.rarity?' · '+spec.rarity:'');row.append(legend);const desc=document.createElement('p');desc.textContent=describeItem(spec);row.append(desc);
- if(spec?.kind==='weapon'||spec?.kind==='armor')addAction(row,'Equip','equip',{item:name},!!c||p.equipment[spec.kind]===name);
+ if(spec?.kind==='weapon'||spec?.kind==='armor')addAction(row,'Equip','equip',{item:name},!!c||p.equipment[spec.kind]===name||p.level<(spec.level_required||1));
  if(spec?.kind==='consumable')addAction(row,'Use','use',{item:name});
  if(spec)addAction(row,'Sell · '+Math.floor(spec.price/2)+' GP','sell',{item:name},!!c||(n===1&&Object.values(p.equipment).includes(name)));
  inv.append(row)}
