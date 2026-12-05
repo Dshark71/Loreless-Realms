@@ -62,7 +62,7 @@ def profile_login(name,pin,create):
     key=profile_name(name); validate_pin(pin)
     with PROFILE_LOCK:
         rows=profiles()
-        if create:
+        if create is True or (create=='auto' and key not in rows):
             if key in rows: raise ValueError('Player name already exists; sign in instead')
             salt=secrets.token_hex(16)
             row={'id':secrets.token_hex(16),'salt':salt,'pin_hash':pin_digest(pin,salt)}
@@ -431,7 +431,7 @@ class Handler(BaseHTTPRequestHandler):
                 code=d.get('code','')
                 if not isinstance(code,str) or not hmac.compare_digest(code.encode(),TOKEN.encode()):
                     self.reply(401,{'error':'Access code rejected'}); return
-                pid=profile_login(d.get('name',''),d.get('pin',''),d.get('create') is True)
+                pid=profile_login(d.get('name',''),d.get('pin',''),'auto' if d.get('create')=='auto' else d.get('create') is True)
                 self.reply(200,{'remembered':bool(d.get('remember'))},self.cookie(session_for(pid),bool(d.get('remember')))); return
             if self.path=='/api/logout':
                 self.reply(200,{'ok':True},self.cookie('',clear=True)); return
