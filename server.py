@@ -464,7 +464,7 @@ def public(s,pid):
     merchant=local_merchant(s)
     result['local_merchant']=merchant
     result['shop_catalog']={k:{**CATALOG[k],'stock':n} for k,n in merchant['stock'].items() if k in CATALOG and n>0} if merchant else {}
-    result['art_enabled']=art_config()['enabled'];result['art_quality']=art_config()['quality']
+    result['art_enabled']=art_config()['enabled'];result['art_quality']='calibrated'
     result['mine']=[int(k) for k,v in s['owners'].items() if v==pid]
     result['claimed']=sorted(int(k) for k in s['owners'])
     result['is_host']=s.get('lobby_host')==pid
@@ -490,7 +490,7 @@ def art_config():
     if quality not in ('fast','balanced','detail'):quality='balanced'
     return {'enabled':os.getenv('LORELESS_ART')=='1','quality':quality,'unload_dm':os.getenv('LORELESS_ART_UNLOAD_DM','1')=='1'}
 def art_diagnostic():
-    cfg=art_config();out={**cfg,**art_state(),'reachable':False,'checkpoint':''}
+    cfg=art_config();out={**cfg,**art_state(),'reachable':False,'checkpoint':'','quality':'calibrated'}
     if not cfg['enabled']:return out
     try:
         with urllib.request.urlopen('http://127.0.0.1:7860/sdapi/v1/options',timeout=4) as response:
@@ -504,6 +504,12 @@ def unload_dm_for_art():
     with urllib.request.urlopen(req,timeout=30) as response:
         result=json.loads(response.read(1024*1024))
     if result.get('error'):raise RuntimeError('Could not unload DM model')
+    for attempt in range(15):
+        with urllib.request.urlopen('http://127.0.0.1:11434/api/ps',timeout=5) as response:
+            running=json.loads(response.read(1024*1024)).get('models',[])
+        if not running:return
+        time.sleep(1)
+    raise RuntimeError('Ollama still has a model loaded. Stop all loaded models before generating artwork.')
 def unload_art_checkpoint():
     # Best effort: not all compatible servers implement this endpoint.
     try:
@@ -515,7 +521,7 @@ def art_subject(s,kind,key):
         i=int(key)
         if not 0<=i<len(s['players']): raise ValueError('Invalid character')
         p=s['players'][i]
-        return 'Original fantasy RPG head and shoulders character portrait, expressive face, ornate costume, atmospheric painted lighting, '+', '.join(str(p.get(k,'')) for k in ('name','species','role','appearance'))
+        return 'fantasy RPG character portrait, detailed face, centered head and shoulders, dramatic lighting, concept art, '+', '.join(str(p.get(k,'')) for k in ('species','role','appearance') if p.get(k))
     if kind=='item' and key in catalog(s):
         return 'Fantasy RPG inventory item illustration, isolated object, '+key+', '+catalog(s)[key].get('description','')
     if kind=='scene':
@@ -536,13 +542,16 @@ def art_subject(s,kind,key):
     if kind=='npc' and key.strip():
         return 'Fantasy RPG NPC portrait, '+clean(key,150)
     raise ValueError('Invalid artwork subject')
-def art_key(prompt): return hashlib.sha256(('v16:'+art_config()['quality']+':'+prompt).encode()).hexdigest()
+def art_key(prompt): return hashlib.sha256(('v171-calibrated:'+art_config()['quality']+':'+prompt).encode()).hexdigest()
 def generate_art(prompt,destination,wide=False):
     # Optional local AUTOMATIC1111-compatible API, never remote.
     import base64
     quality=art_config()['quality']
-    width,height,steps=({'fast':(640,384,12),'balanced':(704,448,20),'detail':(768,448,28)} if wide else {'fast':(384,384,12),'balanced':(512,512,20),'detail':(576,576,28)})[quality]
-    payload={'prompt':prompt+', detailed fantasy illustration, painterly lighting, no lettering','negative_prompt':'text, watermark, logo, blurry, low quality','width':width,'height':height,'steps':steps,'batch_size':1,'n_iter':1}
+    # Calibration: stay within the manually verified pixel budget for every subject.
+    width,height,steps=(448,320,25) if wide else (384,384,25)
+    payload={'prompt':prompt+', highly detailed, digital painting, no lettering','negative_prompt':'abstract, glitch, distorted, deformed, low quality, blurry, noise, artifact, extra limbs, cropped, text, watermark, logo','width':width,'height':height,'steps':steps,'sampler_name':'Euler a','scheduler':'Automatic','cfg_scale':7,'seed':-1,'batch_size':1,'n_iter':1,'enable_hr':False,'restore_faces':False,'save_images':False,'send_images':True}
+    print('ART REQUEST: '+json.dumps(payload,ensure_ascii=True),flush=True)
+    started=time.monotonic()
     art_state(phase='releasing DM memory',error='')
     unload_dm_for_art()
     art_state(phase='generating',width=width,height=height,steps=steps)
@@ -550,6 +559,8 @@ def generate_art(prompt,destination,wide=False):
     try:
         with urllib.request.urlopen(req,timeout=300) as response:
             data=json.loads(response.read(16*1024*1024))
+        print('ART RESPONSE: '+str(data.get('info',''))[:3000],flush=True)
+        print('ART seconds: '+str(round(time.monotonic()-started,1)),flush=True)
     finally:
         art_state(phase='releasing artwork memory')
         unload_art_checkpoint()
@@ -677,7 +688,7 @@ class Handler(BaseHTTPRequestHandler):
         return True
     def do_GET(self):
         if self.path=='/api/health':
-            if self.allowed(): self.reply(200,{'model':MODEL,'version':'0.16.0','mode':'private-multiplayer'})
+            if self.allowed(): self.reply(200,{'model':MODEL,'version':'0.17.1','mode':'private-multiplayer'})
             return
         if self.path.startswith('/api/live/'):
             if not self.allowed(): return
@@ -753,6 +764,7 @@ class Handler(BaseHTTPRequestHandler):
                         elif self.pid not in s['owners'].values():raise ValueError('Claim a character first')
                         if live_snapshot(s['id']).get('phase')=='awaiting_roll':raise ValueError('Finish or pass the pending roll first')
                         prompt=art_subject(s,kind,key);digest=art_key(prompt)
+                        if d.get('regenerate') is True:digest=hashlib.sha256((digest+secrets.token_hex(16)).encode()).hexdigest()
                         folder=DATA/'art';folder.mkdir(exist_ok=True);path=folder/(digest+'.png')
                         art_state(phase='preparing',error='',kind=kind,started=time.time())
                         if not path.exists():generate_art(prompt,path,kind in ('scene','battle','location'))
@@ -1331,7 +1343,7 @@ if __name__=='__main__':
         recover_campaign(); sys.exit(0)
     if '--delete-campaign' in sys.argv:
         archive_campaign(); sys.exit(0)
-    print('Loreless Realms v0.16.0 — Local Art Engine')
+    print('Loreless Realms v0.17.1 — Local Art Engine')
     print('Open http://127.0.0.1:8765')
     print('Host access code: '+TOKEN)
     print('Keep this window open. Do not expose port 8765 or Ollama to the public internet.')
