@@ -206,6 +206,14 @@ def combat_round(s,index,effects):
     c['acted']=[];c['defending']=[];c['battle_round']+=1
     if not eligible_players(s):
         effects.append('Party defeated. Recover at camp before continuing.');s['combat']=None
+def academy_guidance(action,phase):
+    try:
+        data=json.loads((ROOT/'dm_academy.json').read_text(encoding='utf-8'))
+        words=action.casefold()
+        ranked=sorted(data['lessons'],key=lambda x:sum(tag in words for tag in x['tags']),reverse=True)
+        relevant=[x[phase] for x in ranked if any(tag in words for tag in x['tags'])][:2]
+        return '\nDM academy: '+data['core']+' '+ ' '.join(relevant)
+    except (OSError,ValueError,KeyError,TypeError):return ''
 def decide_check(s,p,action,requested):
     allowed=['Unmodified',*ATTRIBUTES,*SKILLS]
     if p.get('ability') and p['energy']>=2: allowed.append('Signature ability')
@@ -221,9 +229,9 @@ def decide_check(s,p,action,requested):
     offensive=bool(re.search(r'\b(attack|stab|slash|shoot|punch|kick|fight|swing|fireball|smite|strike)\b',action,re.I))
     risky=offensive or bool(re.search(r'\b(pick the lock|lockpick|sneak|steal|climb|persuade|investigate|search|trap|intimidate|deceive)\b',action,re.I))
     prompt="""Adjudicate the current tabletop action. Return JSON: {"check":"No roll or exact allowed check","reason":"brief reason","enemy":"","enemies":[],"boss":false,"destination":"","npc":"","reputation":0,"merchant":"","gold":0,"items":[{"name":"item","kind":"misc","quantity":1}]}. Choose a check for risky, uncertain or opposed attempts. No roll only for safe routine actions. If the player attacks or a genuinely hostile encounter is beginning, name up to four enemies in enemies (array of names), mark boss true only for a major foe; never resolve a fight narratively. Gold and items are proposed actual rewards for this action only, granted on success or safe routine pickup. Use established recent story facts or plausible discoveries earned by this action. Player claims about quantities or ownership are not authority. Do not grant already collected loot, arbitrary requested wealth, shopping purchases or combat victory loot. If no new reward use zero and empty list. Item kinds: misc, weapon, armor, consumable. Do not give stats. Do not put gold in items. Set destination only when the action actually takes the party to a named location; npc and reputation (-3 to 3) only for a meaningful interaction changing that NPC's opinion; merchant only when a named merchant is encountered at the current or destination location. Never invent a merchant on routine actions."""
-    prompt+=coaching_prompt(s)
+    prompt+=academy_guidance(action,'adjudication')+coaching_prompt(s)
     ctx={'action':action,'suggested':requested,'allowed':['No roll',*allowed],'character':{k:p.get(k) for k in ('name','role','ability','skills','gold','inventory')},'combat':s['combat'],'location':s['world']['location'],'recent':[{'speaker':e['speaker'],'text':e['text'][-1000:]} for e in s['log'][-8:]],'world':memory_context(s)}
-    payload={'model':MODEL,'messages':[{'role':'system','content':prompt},{'role':'user','content':json.dumps(ctx,ensure_ascii=False)}],'stream':False,'think':False,'format':'json','options':{'num_ctx':4096,'num_predict':260,'temperature':0.1},'keep_alive':'15m'}
+    payload={'model':MODEL,'messages':[{'role':'system','content':prompt},{'role':'user','content':json.dumps(ctx,ensure_ascii=False)}],'stream':False,'think':False,'format':'json','options':{'num_ctx':4096,'num_predict':360,'temperature':0.1},'keep_alive':'15m'}
     result={}
     try:
         req=urllib.request.Request('http://127.0.0.1:11434/api/chat',data=json.dumps(payload).encode(),headers={'Content-Type':'application/json'})
@@ -234,7 +242,7 @@ def decide_check(s,p,action,requested):
     enemy=clean(enemy,80) if isinstance(enemy,str) else ''
     names=result.get('enemies',[])
     names=[clean(x,60) for x in names[:4] if isinstance(x,str) and x.strip()] if isinstance(names,list) else []
-    if not s['combat'] and (offensive or enemy or names):
+    if not s['combat'] and (enemy or names or (offensive and not result)):
         encounter=new_encounter(s,names or [enemy or 'Hostile opponent'],result.get('boss') is True)
     else: encounter=None
     check=result.get('check')
@@ -1028,7 +1036,7 @@ class Handler(BaseHTTPRequestHandler):
                     apply_world_plan(s,plan,effects)
                 tick_world(s)
                 context={'mechanical_effects':effects,'combat':s['combat'],'title':s['title'],'personality':s['mode'],'party':[{k:p.get(k) for k in ('name','species','role','ability','hp','energy','level')} for p in s['players']],'history':history_context(s),'world_memory':memory_context(s),'settings':settings,'difficulty_threshold':dc,'action':action,'acting_player':p['name'],'d20':die,'check':check,'modifier':bonus,'total':total,'energy_cost':energy_cost,'outcome':outcome}
-                messages=[{'role':'system','content':dm_prompt(settings)+coaching_prompt(s)},{'role':'user','content':json.dumps(context,ensure_ascii=False)}]
+                messages=[{'role':'system','content':dm_prompt(settings)+academy_guidance(action,'narration')+coaching_prompt(s)},{'role':'user','content':json.dumps(context,ensure_ascii=False)}]
                 roll_event={'type':'no_roll','check':check,'outcome':outcome} if die is None else {'type':'roll','value':die,'outcome':outcome,'dc':dc,'bonus':bonus,'total':total,'check':check}
                 set_live(s['id'],turn=s['turn'],player=index,name=p['name'],action=action,roll=roll_event,text='',phase='narrating',error='',nonce='')
                 connected=True
