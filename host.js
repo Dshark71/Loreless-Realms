@@ -41,7 +41,7 @@ setInterval(async()=>{
  if(!busy&&snapshot.revision!==state.revision){
  const next=await json('/api/campaign/'+cid);
  if(state?.id!==cid||busy||$('game').hidden)return;
- state=next;render();
+ state=next;render();return;
  }else if(!busy){state.active_player=snapshot.active_player;state.round=snapshot.round}
  renderTurn(snapshot.live||{});
  }catch(e){if(state?.id===cid&&!busy)status(e.message)}
@@ -136,7 +136,7 @@ function resetDice(){clearInterval(diceTicker);diceTicker=null;pendingRoll=null;
 $('send').onclick=()=>{
  if(busy||pendingRoll||!state||state.phase!=='active'||!canAct())return;
  const action=$('action').value.trim();if(!action){status('Enter an action first');return}if(!state.mine.length){status('Claim a character first');return}
- const player=state.active_player,check=$('check').value;
+ const player=state.active_player;if($('actor').value!==String(player)){$('actor').value=String(player);renderChecks()}const check=$('check').value;
  pendingRoll={id:state.id,turn:state.turn,player,action,check};
  $('diceAction').textContent=state.players[player].name+' · '+check+'\n'+action;
  $('diceResult').textContent='Modifier '+signed(checkBonus(state.players[player],check))+' · target '+({Story:5,Easy:8,Normal:12,Hard:15,Brutal:18}[state.settings.difficulty]);
