@@ -464,7 +464,7 @@ def public(s,pid):
     merchant=local_merchant(s)
     result['local_merchant']=merchant
     result['shop_catalog']={k:{**CATALOG[k],'stock':n} for k,n in merchant['stock'].items() if k in CATALOG and n>0} if merchant else {}
-    result['art_enabled']=bool(os.getenv('LORELESS_ART')=='1')
+    result['art_enabled']=art_config()['enabled'];result['art_quality']=art_config()['quality']
     result['mine']=[int(k) for k,v in s['owners'].items() if v==pid]
     result['claimed']=sorted(int(k) for k in s['owners'])
     result['is_host']=s.get('lobby_host')==pid
@@ -480,6 +480,36 @@ def load(cid):
     if str(uuid.UUID(cid))!=cid: raise ValueError('Invalid campaign ID')
     return normalize(json.loads((DATA/(cid+'.json')).read_text(encoding='utf-8')))
 ART_LOCK=threading.Lock()
+ART_STATE_LOCK=threading.Lock()
+ART_STATE={'phase':'idle'}
+def art_state(**updates):
+    with ART_STATE_LOCK:
+        ART_STATE.update(updates);return dict(ART_STATE)
+def art_config():
+    quality=os.getenv('LORELESS_ART_QUALITY','balanced').lower()
+    if quality not in ('fast','balanced','detail'):quality='balanced'
+    return {'enabled':os.getenv('LORELESS_ART')=='1','quality':quality,'unload_dm':os.getenv('LORELESS_ART_UNLOAD_DM','1')=='1'}
+def art_diagnostic():
+    cfg=art_config();out={**cfg,**art_state(),'reachable':False,'checkpoint':''}
+    if not cfg['enabled']:return out
+    try:
+        with urllib.request.urlopen('http://127.0.0.1:7860/sdapi/v1/options',timeout=4) as response:
+            opts=json.loads(response.read(1024*1024))
+        out['reachable']=isinstance(opts,dict);out['checkpoint']=str(opts.get('sd_model_checkpoint') or '')[:180]
+    except Exception:out['diagnostic']='Cannot reach local artwork API on port 7860.'
+    return out
+def unload_dm_for_art():
+    if not art_config()['unload_dm']:return
+    req=urllib.request.Request('http://127.0.0.1:11434/api/generate',data=json.dumps({'model':MODEL,'keep_alive':0}).encode(),headers={'Content-Type':'application/json'})
+    with urllib.request.urlopen(req,timeout=30) as response:
+        result=json.loads(response.read(1024*1024))
+    if result.get('error'):raise RuntimeError('Could not unload DM model')
+def unload_art_checkpoint():
+    # Best effort: not all compatible servers implement this endpoint.
+    try:
+        req=urllib.request.Request('http://127.0.0.1:7860/sdapi/v1/unload-checkpoint',data=b'{}',headers={'Content-Type':'application/json'})
+        with urllib.request.urlopen(req,timeout=30) as response:response.read(65536)
+    except Exception:print('Art checkpoint release unavailable; use the image engine low-VRAM settings or close it before continuing.')
 def art_subject(s,kind,key):
     if kind=='character':
         i=int(key)
@@ -506,14 +536,23 @@ def art_subject(s,kind,key):
     if kind=='npc' and key.strip():
         return 'Fantasy RPG NPC portrait, '+clean(key,150)
     raise ValueError('Invalid artwork subject')
-def art_key(prompt): return hashlib.sha256(prompt.encode()).hexdigest()
+def art_key(prompt): return hashlib.sha256(('v16:'+art_config()['quality']+':'+prompt).encode()).hexdigest()
 def generate_art(prompt,destination,wide=False):
     # Optional local AUTOMATIC1111-compatible API, never remote.
     import base64
-    payload={'prompt':prompt+', digital painting, detailed, no lettering','negative_prompt':'text, watermark, logo','width':768 if wide else 512,'height':448 if wide else 512,'steps':20,'batch_size':1,'n_iter':1}
+    quality=art_config()['quality']
+    width,height,steps=({'fast':(640,384,12),'balanced':(704,448,20),'detail':(768,448,28)} if wide else {'fast':(384,384,12),'balanced':(512,512,20),'detail':(576,576,28)})[quality]
+    payload={'prompt':prompt+', detailed fantasy illustration, painterly lighting, no lettering','negative_prompt':'text, watermark, logo, blurry, low quality','width':width,'height':height,'steps':steps,'batch_size':1,'n_iter':1}
+    art_state(phase='releasing DM memory',error='')
+    unload_dm_for_art()
+    art_state(phase='generating',width=width,height=height,steps=steps)
     req=urllib.request.Request('http://127.0.0.1:7860/sdapi/v1/txt2img',data=json.dumps(payload).encode(),headers={'Content-Type':'application/json'})
-    with urllib.request.urlopen(req,timeout=300) as response:
-        data=json.loads(response.read(16*1024*1024))
+    try:
+        with urllib.request.urlopen(req,timeout=300) as response:
+            data=json.loads(response.read(16*1024*1024))
+    finally:
+        art_state(phase='releasing artwork memory')
+        unload_art_checkpoint()
     raw=base64.b64decode(data['images'][0],validate=True)
     if not raw.startswith(b'\x89PNG\r\n\x1a\n') or len(raw)>8*1024*1024: raise ValueError('Invalid generated PNG')
     tmp=destination.with_suffix('.tmp'); tmp.write_bytes(raw); tmp.replace(destination)
@@ -638,7 +677,7 @@ class Handler(BaseHTTPRequestHandler):
         return True
     def do_GET(self):
         if self.path=='/api/health':
-            if self.allowed(): self.reply(200,{'model':MODEL,'version':'0.15.0','mode':'private-multiplayer'})
+            if self.allowed(): self.reply(200,{'model':MODEL,'version':'0.16.0','mode':'private-multiplayer'})
             return
         if self.path.startswith('/api/live/'):
             if not self.allowed(): return
@@ -661,6 +700,9 @@ class Handler(BaseHTTPRequestHandler):
             if not self.allowed(): return
             try: self.reply(200,public(load(self.path.split('/')[-1]),self.pid))
             except (ValueError,FileNotFoundError): self.reply(404,{'error':'Campaign not found'})
+            return
+        if self.path=='/api/art/status':
+            if self.allowed():self.reply(200,art_diagnostic())
             return
         if self.path.startswith('/api/art/'):
             if not self.allowed(): return
@@ -712,7 +754,9 @@ class Handler(BaseHTTPRequestHandler):
                         if live_snapshot(s['id']).get('phase')=='awaiting_roll':raise ValueError('Finish or pass the pending roll first')
                         prompt=art_subject(s,kind,key);digest=art_key(prompt)
                         folder=DATA/'art';folder.mkdir(exist_ok=True);path=folder/(digest+'.png')
+                        art_state(phase='preparing',error='',kind=kind,started=time.time())
                         if not path.exists():generate_art(prompt,path,kind in ('scene','battle','location'))
+                        art_state(phase='saving')
                         changed=True
                         if kind=='character':s['players'][index]['portrait']=digest
                         elif kind=='scene':
@@ -727,9 +771,11 @@ class Handler(BaseHTTPRequestHandler):
                         elif kind=='item':s['item_art'][key]=digest
                         else:changed=False
                         if changed:s['revision']+=1;save(s)
+                        art_state(phase='idle',error='')
                         self.reply(200,{'url':'/api/art/'+digest,'key':digest});return
                     finally:LOCK.release()
                 except Exception as e:
+                    art_state(phase='idle',error=str(e)[:180])
                     self.reply(503,{'error':'Artwork unavailable: '+str(e)[:200]});return
                 finally:ART_LOCK.release()
             if self.path=='/api/campaign/delete':
@@ -1285,7 +1331,7 @@ if __name__=='__main__':
         recover_campaign(); sys.exit(0)
     if '--delete-campaign' in sys.argv:
         archive_campaign(); sys.exit(0)
-    print('Loreless Realms v0.15.0 — World Atlas')
+    print('Loreless Realms v0.16.0 — Local Art Engine')
     print('Open http://127.0.0.1:8765')
     print('Host access code: '+TOKEN)
     print('Keep this window open. Do not expose port 8765 or Ollama to the public internet.')
