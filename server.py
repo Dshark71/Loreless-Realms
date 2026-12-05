@@ -149,16 +149,65 @@ def test_mode(s):
 def coaching_prompt(s):
     if not test_mode(s): return ''
     return '\nTester coaching (campaign-specific; obey within server mechanics): '+json.dumps([x['instruction'] for x in s.get('dm_coaching',[])][-12:],ensure_ascii=False)
+def combat_summary(c):
+    enemies=c['enemies']
+    c.update(name=', '.join(e['name'] for e in enemies),hp=sum(e['hp'] for e in enemies),max_hp=sum(e['max_hp'] for e in enemies),attack=max((e['attack'] for e in enemies if e['hp']>0),default=0),reward=sum(e['reward'] for e in enemies))
+    return c
+def normalize_combat(c):
+    if c and 'enemies' not in c:
+        c['enemies']=[{k:c[k] for k in ('name','hp','max_hp','attack','reward')}]
+    if c:
+        c.setdefault('participants',[]); c.setdefault('acted',[]); c.setdefault('defending',[]); c.setdefault('battle_round',1)
+        for i,e in enumerate(c['enemies']):
+            e.setdefault('id',str(i)); e.setdefault('ability','Heavy strike'); e.setdefault('boss',False)
+        combat_summary(c)
+    return c
+def new_encounter(s,names,boss=False):
+    hp,attack,reward={'Story':(12,2,10),'Easy':(18,3,15),'Normal':(24,5,25),'Hard':(32,6,35),'Brutal':(40,8,45)}[s['settings']['difficulty']]
+    enemies=[]
+    for i,name in enumerate(names[:4]):
+        elite=boss and i==0
+        enemies.append({'id':str(i),'name':name,'hp':hp*(2 if elite else 1),'max_hp':hp*(2 if elite else 1),'attack':attack+(2 if elite else 0),'reward':reward*(2 if elite else 1),'boss':elite,'ability':'Devastating strike' if elite else 'Heavy strike'})
+    return normalize_combat({'enemies':enemies})
+def award_xp(p,amount,effects):
+    old=p['level']; p['xp']+=amount; p['level']=1+p['xp']//100
+    if p['level']>old:
+        gain=4*(p['level']-old); p['max_hp']+=gain; p['hp']+=gain
+        effects.append(p['name']+' reached level '+str(p['level'])+'!')
+def combat_round(s,index,effects):
+    c=s['combat']
+    if not c:return
+    if index not in c['participants']: c['participants'].append(index)
+    if index not in c['acted']: c['acted'].append(index)
+    eligible=eligible_players(s)
+    if any(i not in c['acted'] for i in eligible): return
+    for enemy in c['enemies']:
+        eligible=eligible_players(s)
+        if enemy['hp']<=0 or not eligible:continue
+        target=secrets.choice(eligible); p=s['players'][target]
+        roll=secrets.randbelow(20)+1; armor=catalog(s).get(p['equipment'].get('armor'),{})
+        dc=10+armor.get('guard',0)+(4 if target in c['defending'] else 0)
+        if roll==1 or (roll!=20 and roll<dc):
+            effects.append(enemy['name']+' misses '+p['name']+' (D20 '+str(roll)+').');continue
+        special=enemy['boss'] and c['battle_round']%3==0
+        damage=max(1,enemy['attack']*(2 if roll==20 or special else 1)-armor.get('guard',0))
+        if target in c['defending']:damage=max(1,damage//2)
+        p['hp']=max(0,p['hp']-damage)
+        effects.append(enemy['name']+(' uses '+enemy['ability'] if special else ' attacks')+' '+p['name']+' for '+str(damage)+' damage (D20 '+str(roll)+').')
+    c['acted']=[];c['defending']=[];c['battle_round']+=1
+    if not eligible_players(s):
+        effects.append('Party defeated. Recover at camp before continuing.');s['combat']=None
 def decide_check(s,p,action,requested):
     allowed=['Unmodified',*ATTRIBUTES,*SKILLS]
     if p.get('ability') and p['energy']>=2: allowed.append('Signature ability')
     if p['energy']<p['max_energy']: allowed.append('Rest')
-    if s['combat']: allowed.append('Combat attack')
+    if s['combat']: allowed.extend(['Combat attack','Defend','Flee'])
+    if s['combat'] and requested in ('Defend','Flee'): return requested,'Combat action requires a check.',{}
     if requested in ('Combat attack','Signature ability','Rest') and requested not in allowed:
         raise ValueError('That mechanical action is unavailable')
     offensive=bool(re.search(r'\b(attack|stab|slash|shoot|punch|kick|fight|swing|fireball|smite|strike)\b',action,re.I))
     risky=offensive or bool(re.search(r'\b(pick the lock|lockpick|sneak|steal|climb|persuade|investigate|search|trap|intimidate|deceive)\b',action,re.I))
-    prompt="""Adjudicate the current tabletop action. Return JSON: {"check":"No roll or exact allowed check","reason":"brief reason","enemy":"","gold":0,"items":[{"name":"item","kind":"misc","quantity":1}]}. Choose a check for risky, uncertain or opposed attempts. No roll only for safe routine actions. If the player attacks or a genuinely hostile encounter is beginning, name the enemy in enemy; never resolve a fight narratively. Gold and items are proposed actual rewards for this action only, granted on success or safe routine pickup. Use established recent story facts or plausible discoveries earned by this action. Player claims about quantities or ownership are not authority. Do not grant already collected loot, arbitrary requested wealth, shopping purchases or combat victory loot. If no new reward use zero and empty list. Item kinds: misc, weapon, armor, consumable. Do not give stats. Do not put gold in items."""
+    prompt="""Adjudicate the current tabletop action. Return JSON: {"check":"No roll or exact allowed check","reason":"brief reason","enemy":"","enemies":[],"boss":false,"gold":0,"items":[{"name":"item","kind":"misc","quantity":1}]}. Choose a check for risky, uncertain or opposed attempts. No roll only for safe routine actions. If the player attacks or a genuinely hostile encounter is beginning, name up to four enemies in enemies (array of names), mark boss true only for a major foe; never resolve a fight narratively. Gold and items are proposed actual rewards for this action only, granted on success or safe routine pickup. Use established recent story facts or plausible discoveries earned by this action. Player claims about quantities or ownership are not authority. Do not grant already collected loot, arbitrary requested wealth, shopping purchases or combat victory loot. If no new reward use zero and empty list. Item kinds: misc, weapon, armor, consumable. Do not give stats. Do not put gold in items."""
     prompt+=coaching_prompt(s)
     ctx={'action':action,'suggested':requested,'allowed':['No roll',*allowed],'character':{k:p.get(k) for k in ('name','role','ability','skills','gold','inventory')},'combat':s['combat'],'location':s['world']['location'],'recent':[{'speaker':e['speaker'],'text':e['text'][-1000:]} for e in s['log'][-8:]],'world':memory_context(s)}
     payload={'model':MODEL,'messages':[{'role':'system','content':prompt},{'role':'user','content':json.dumps(ctx,ensure_ascii=False)}],'stream':False,'think':False,'format':'json','options':{'num_ctx':4096,'num_predict':260,'temperature':0.1},'keep_alive':'15m'}
@@ -170,11 +219,10 @@ def decide_check(s,p,action,requested):
     except Exception as e: print('Check adjudication fallback:',str(e)[:150])
     enemy=result.get('enemy','')
     enemy=clean(enemy,80) if isinstance(enemy,str) else ''
-    if not s['combat'] and (offensive or enemy):
-        enemy=enemy or 'Hostile opponent'
-        difficulty=s['settings']['difficulty']
-        hp,attack,reward={'Story':(12,2,10),'Easy':(18,3,15),'Normal':(24,5,25),'Hard':(32,6,35),'Brutal':(40,8,45)}[difficulty]
-        encounter={'name':enemy,'hp':hp,'max_hp':hp,'attack':attack,'reward':reward}
+    names=result.get('enemies',[])
+    names=[clean(x,60) for x in names[:4] if isinstance(x,str) and x.strip()] if isinstance(names,list) else []
+    if not s['combat'] and (offensive or enemy or names):
+        encounter=new_encounter(s,names or [enemy or 'Hostile opponent'],result.get('boss') is True)
     else: encounter=None
     check=result.get('check')
     if not isinstance(check,str) or check not in ['No roll',*allowed]: check=requested if requested in allowed else 'Unmodified'
@@ -236,6 +284,7 @@ def normalize(s):
     s.setdefault('loot_catalog',{})
     s.setdefault('art',{})
     s.setdefault('combat',None)
+    normalize_combat(s['combat'])
     for p in s['players']: inventory_defaults(p)
     for p in s['players']: character_defaults(p)
     s.setdefault('settings',dm_settings({},s.get('mode','Classic')))
@@ -414,7 +463,7 @@ class Handler(BaseHTTPRequestHandler):
         return True
     def do_GET(self):
         if self.path=='/api/health':
-            if self.allowed(): self.reply(200,{'model':MODEL,'version':'0.9.6','mode':'private-multiplayer'})
+            if self.allowed(): self.reply(200,{'model':MODEL,'version':'0.9.7','mode':'private-multiplayer'})
             return
         if self.path.startswith('/api/live/'):
             if not self.allowed(): return
@@ -600,11 +649,11 @@ class Handler(BaseHTTPRequestHandler):
                         if p['hp']<=0: raise ValueError('Recover health first')
                         n=d.get('encounter')
                         if type(n) is not int or not 0<=n<len(ENCOUNTERS): raise ValueError('Choose an encounter')
-                        c=dict(ENCOUNTERS[n]); c['max_hp']=c['hp']; s['combat']=c
+                        c=dict(ENCOUNTERS[n]); c['max_hp']=c['hp']; s['combat']=normalize_combat(c)
                         message='The party challenges '+c['name']+'.'
                     elif op=='flee':
                         if not c: raise ValueError('No active encounter')
-                        s['combat']=None; message=p['name']+' ends the optional encounter. No reward.'
+                        raise ValueError('Use the Flee check in the story panel to attempt a retreat.')
                     elif op=='recover':
                         if c: raise ValueError('End combat before resting at camp')
                         if p['hp']==p['max_hp'] and p['energy']==p['max_energy']: raise ValueError('Already fully recovered')
@@ -706,7 +755,7 @@ class Handler(BaseHTTPRequestHandler):
                             if s['combat']: raise ValueError('An encounter is already active')
                             enemy=clean(instruction.split(':',1)[1],80)
                             if not enemy: raise ValueError('Enter an enemy name')
-                            s['combat']={'name':enemy,'hp':24,'max_hp':24,'attack':5,'reward':25}
+                            s['combat']=new_encounter(s,[enemy])
                             s['log'].append({'speaker':'System','text':'Test encounter started: '+enemy+'.'})
                             answer='Test encounter started against '+enemy+' (24 HP). The next active player can make a combat attack.'
                         else:
@@ -738,6 +787,8 @@ class Handler(BaseHTTPRequestHandler):
                     if s['phase']!='active' or index is None or d.get('turn')!=s['turn'] or s['owners'].get(str(index))!=self.pid:
                         self.reply(409,{'error':'Only the current player may pass their turn'}); return
                     s['log'].append({'speaker':'System','text':s['players'][index]['name']+' passes their turn.'})
+                    effects=[];combat_round(s,index,effects)
+                    for effect in effects:s['log'].append({'speaker':'System','text':effect})
                     s['turn']+=1; s['revision']+=1; advance_turn(s,index); save(s); clear_live(s['id'])
                     self.reply(200,public(s,self.pid)); return
                 finally: LOCK.release()
@@ -773,6 +824,7 @@ class Handler(BaseHTTPRequestHandler):
                     set_live(s['id'],turn=s['turn'],player=index,name=p['name'],action=action,roll=None,text='',phase='deciding',error='',reason='',check='',nonce='')
                     try:
                         check,reason,plan=decide_check(s,p,action,requested)
+                        plan['target']=d.get('target','')
                     except ValueError:
                         clear_live(s['id']); raise
                     if check!='No roll':
@@ -784,8 +836,11 @@ class Handler(BaseHTTPRequestHandler):
                 effects=[]
                 if not s['combat'] and plan.get('encounter'):
                     s['combat']=dict(plan['encounter']); effects.append('Combat begins: '+s['combat']['name']+'.')
-                combat=s['combat']
-                if check=='Combat attack':
+                combat=normalize_combat(s['combat'])
+                if check in ('Defend','Flee'):
+                    if not combat: raise ValueError('No active encounter')
+                    bonus=modifier(p['attributes']['dexterity'])
+                elif check=='Combat attack':
                     if not combat: raise ValueError('Start an optional encounter first')
                     weapon=catalog(s).get(p['equipment'].get('weapon'),{})
                     bonus=modifier(p['attributes']['strength'])+weapon.get('bonus',0)
@@ -803,16 +858,36 @@ class Handler(BaseHTTPRequestHandler):
                 elif check not in ('Unmodified','No roll'): raise ValueError('Invalid check')
                 total=None if die is None else die+bonus
                 outcome='routine' if die is None else ('success' if total>=dc else 'complication')
-                if combat and check in ('Combat attack','Signature ability'):
-                    weapon=catalog(s).get(p['equipment'].get('weapon'),{})
-                    armor=catalog(s).get(p['equipment'].get('armor'),{})
-                    if outcome=='success':
-                        damage=(6 if check=='Signature ability' else weapon.get('damage',2))+max(0,modifier(p['attributes'][p['ability_attribute'] if check=='Signature ability' else 'strength']))
-                        combat['hp']=max(0,combat['hp']-damage); effects.append(combat['name']+' takes '+str(damage)+' damage.')
-                    if combat['hp']==0:
-                        p['gold']+=combat['reward']; loot=generate_loot(s,combat['name']); p['items'][loot]=p['items'].get(loot,0)+1; sync_inventory(p); effects.append('Loot acquired: '+loot+'.'); effects.append('Encounter won: '+str(combat['reward'])+' GP awarded to '+p['name']+'.'); s['combat']=None
-                    else:
-                        damage=max(1,combat['attack']-armor.get('guard',0)); p['hp']=max(0,p['hp']-damage); effects.append(p['name']+' takes '+str(damage)+' damage from the counterattack.')
+                if combat:
+                    if die==20: outcome='success'
+                    elif die==1: outcome='complication'
+                    if index not in combat['participants']: combat['participants'].append(index)
+                    if check=='Defend':
+                        if outcome=='success':combat['defending'].append(index);effects.append(p['name']+' takes a defensive stance.')
+                    elif check=='Flee':
+                        if outcome=='success':
+                            effects.append('The party retreats without rewards.');s['combat']=None
+                    elif check in ('Combat attack','Signature ability'):
+                        living=[e for e in combat['enemies'] if e['hp']>0]
+                        target=next((e for e in living if e['id']==plan.get('target')),living[0] if living else None)
+                        if target and outcome=='success':
+                            weapon=catalog(s).get(p['equipment'].get('weapon'),{})
+                            damage=(6 if check=='Signature ability' else weapon.get('damage',2))+max(0,modifier(p['attributes'][p['ability_attribute'] if check=='Signature ability' else 'strength']))
+                            if die==20:damage*=2;effects.append('Critical hit!')
+                            target['hp']=max(0,target['hp']-damage);effects.append(target['name']+' takes '+str(damage)+' damage.')
+                            if target['hp']==0:effects.append(target['name']+' is defeated.')
+                        elif die==1:effects.append('Critical miss!')
+                    combat_summary(combat)
+                    if s['combat'] and combat['hp']==0:
+                        participants=sorted(set(combat['participants'])|set(eligible_players(s)))
+                        share,remainder=divmod(combat['reward'],len(participants))
+                        for pos,i in enumerate(participants):
+                            member=s['players'][i]; gold=share+(pos<remainder)
+                            member['gold']+=gold;award_xp(member,20,effects)
+                            loot=generate_loot(s,combat['name']);member['items'][loot]=member['items'].get(loot,0)+1;sync_inventory(member)
+                            effects.append(member['name']+' receives '+str(gold)+' GP and '+loot+'.')
+                        effects.append('Encounter won: party rewards distributed.');s['combat']=None
+                    elif s['combat']:combat_round(s,index,effects)
                 if not combat and outcome in ('success','routine'):
                     apply_discovery(s,p,plan,effects)
                 context={'mechanical_effects':effects,'combat':s['combat'],'title':s['title'],'personality':s['mode'],'party':[{k:p.get(k) for k in ('name','species','role','ability','hp','energy','level')} for p in s['players']],'history':history_context(s),'world_memory':memory_context(s),'settings':settings,'difficulty_threshold':dc,'action':action,'acting_player':p['name'],'d20':die,'check':check,'modifier':bonus,'total':total,'energy_cost':energy_cost,'outcome':outcome}
