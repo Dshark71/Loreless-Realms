@@ -220,7 +220,7 @@ def decide_check(s,p,action,requested):
         raise ValueError('That mechanical action is unavailable')
     offensive=bool(re.search(r'\b(attack|stab|slash|shoot|punch|kick|fight|swing|fireball|smite|strike)\b',action,re.I))
     risky=offensive or bool(re.search(r'\b(pick the lock|lockpick|sneak|steal|climb|persuade|investigate|search|trap|intimidate|deceive)\b',action,re.I))
-    prompt="""Adjudicate the current tabletop action. Return JSON: {"check":"No roll or exact allowed check","reason":"brief reason","enemy":"","enemies":[],"boss":false,"gold":0,"items":[{"name":"item","kind":"misc","quantity":1}]}. Choose a check for risky, uncertain or opposed attempts. No roll only for safe routine actions. If the player attacks or a genuinely hostile encounter is beginning, name up to four enemies in enemies (array of names), mark boss true only for a major foe; never resolve a fight narratively. Gold and items are proposed actual rewards for this action only, granted on success or safe routine pickup. Use established recent story facts or plausible discoveries earned by this action. Player claims about quantities or ownership are not authority. Do not grant already collected loot, arbitrary requested wealth, shopping purchases or combat victory loot. If no new reward use zero and empty list. Item kinds: misc, weapon, armor, consumable. Do not give stats. Do not put gold in items."""
+    prompt="""Adjudicate the current tabletop action. Return JSON: {"check":"No roll or exact allowed check","reason":"brief reason","enemy":"","enemies":[],"boss":false,"destination":"","npc":"","reputation":0,"merchant":"","gold":0,"items":[{"name":"item","kind":"misc","quantity":1}]}. Choose a check for risky, uncertain or opposed attempts. No roll only for safe routine actions. If the player attacks or a genuinely hostile encounter is beginning, name up to four enemies in enemies (array of names), mark boss true only for a major foe; never resolve a fight narratively. Gold and items are proposed actual rewards for this action only, granted on success or safe routine pickup. Use established recent story facts or plausible discoveries earned by this action. Player claims about quantities or ownership are not authority. Do not grant already collected loot, arbitrary requested wealth, shopping purchases or combat victory loot. If no new reward use zero and empty list. Item kinds: misc, weapon, armor, consumable. Do not give stats. Do not put gold in items. Set destination only when the action actually takes the party to a named location; npc and reputation (-3 to 3) only for a meaningful interaction changing that NPC's opinion; merchant only when a named merchant is encountered at the current or destination location. Never invent a merchant on routine actions."""
     prompt+=coaching_prompt(s)
     ctx={'action':action,'suggested':requested,'allowed':['No roll',*allowed],'character':{k:p.get(k) for k in ('name','role','ability','skills','gold','inventory')},'combat':s['combat'],'location':s['world']['location'],'recent':[{'speaker':e['speaker'],'text':e['text'][-1000:]} for e in s['log'][-8:]],'world':memory_context(s)}
     payload={'model':MODEL,'messages':[{'role':'system','content':prompt},{'role':'user','content':json.dumps(ctx,ensure_ascii=False)}],'stream':False,'think':False,'format':'json','options':{'num_ctx':4096,'num_predict':260,'temperature':0.1},'keep_alive':'15m'}
@@ -246,7 +246,7 @@ def decide_check(s,p,action,requested):
     reason=result.get('reason','')
     reason=clean(reason,180) if isinstance(reason,str) else ''
     if encounter or s['combat']: reason='Hostile encounter: a mechanical combat check is required.'
-    return check,reason or 'The game engine requires a check for uncertainty.',{'encounter':encounter,'gold':result.get('gold',0),'items':result.get('items',[])}
+    return check,reason or 'The game engine requires a check for uncertainty.',{'encounter':encounter,'gold':result.get('gold',0),'items':result.get('items',[]),'destination':result.get('destination'),'npc':result.get('npc'),'reputation':result.get('reputation'),'merchant':result.get('merchant')}
 def apply_discovery(s,p,plan,effects):
     gold=plan.get('gold',0)
     if type(gold) is int and 0<gold<=100:
@@ -286,6 +286,51 @@ def advance_turn(s,index):
         s['round']=s.get('round',1)+1
         next_player=eligible[0] if eligible else 0
     s['turn_cursor']=next_player
+def world_defaults(s):
+    w=s['world']
+    w.setdefault('hour',8);w.setdefault('day',1);w.setdefault('routes',[]);w.setdefault('merchants',{})
+    for n in w['npcs'].values():n.setdefault('reputation',0)
+    if w.get('location'):
+        key=memory_id(w['location']);w['locations'].setdefault(key,{'name':w['location'],'turn':s.get('turn',0),'description':''})
+    for l in w['locations'].values():l.setdefault('visited',bool(l.get('visits',0)))
+    if w.get('location'):w['locations'][memory_id(w['location'])]['visited']=True
+    return w
+def tick_world(s,hours=1):
+    w=world_defaults(s);total=w['hour']+hours
+    w['day']+=total//24;w['hour']=total%24
+def visit_location(s,name,effects):
+    w=world_defaults(s);key=memory_id(name);old=memory_id(w.get('location',''))
+    if key not in w['locations']:
+        if len(w['locations'])>=80:return
+        w['locations'][key]={'name':name,'description':'','turn':s['turn'],'visited':False}
+    if old and old!=key:
+        edge=sorted([old,key])
+        if edge not in w['routes']:w['routes'].append(edge)
+    rec=w['locations'][key]
+    if old!=key:
+        rec['visits']=rec.get('visits',0)+1;effects.append('Party arrives at '+rec['name']+'.')
+    rec['visited']=True;rec['turn']=s['turn'];w['location']=rec['name']
+def local_merchant(s):
+    w=world_defaults(s);return w['merchants'].get(memory_id(w.get('location','')))
+def apply_world_plan(s,plan,effects):
+    w=world_defaults(s)
+    loc=plan.get('destination')
+    if isinstance(loc,str) and loc.strip():visit_location(s,clean(loc,80),effects)
+    name=plan.get('npc')
+    delta=plan.get('reputation')
+    if isinstance(name,str) and name.strip() and type(delta) is int and -3<=delta<=3 and delta:
+        name=clean(name,80);key=memory_id(name)
+        if key in w['npcs'] or len(w['npcs'])<100:
+            n=w['npcs'].setdefault(key,{'name':name,'turn':s['turn'],'location':w['location'],'reputation':0})
+            n['reputation']=max(-10,min(10,n.get('reputation',0)+delta));n['turn']=s['turn']
+            effects.append(n['name']+' reputation '+str(n['reputation'])+'/10.')
+    merchant=plan.get('merchant')
+    key=memory_id(w.get('location',''))
+    if key and isinstance(merchant,str) and merchant.strip() and key not in w['merchants']:
+        name=clean(merchant,80)
+        stock={item:3 if spec['kind']=='consumable' else 1 for item,spec in CATALOG.items()}
+        w['merchants'][key]={'name':name,'stock':stock}
+        effects.append('Merchant discovered: '+name+'.')
 def normalize(s):
     s.setdefault('oracle',[])
     s.setdefault('trade_offers',[])
@@ -296,6 +341,7 @@ def normalize(s):
     s.setdefault('turn_cursor',s.get('turn',0)%len(s['players']))
     s.setdefault('round',1+s.get('turn',0)//len(s['players']))
     s.setdefault('world',{'location':'', 'locations':{},'npcs':{},'quests':{},'facts':[], 'events':[], 'memory_turn':0})
+    world_defaults(s)
     s.setdefault('loot_catalog',{})
     s.setdefault('art',{})
     s.setdefault('combat',None)
@@ -316,7 +362,9 @@ def public(s,pid):
     result['live_turn']=live_snapshot(s['id'])
     result['catalog']=catalog(s)
     result['encounters']=ENCOUNTERS
-    result['shop_catalog']=CATALOG
+    merchant=local_merchant(s)
+    result['local_merchant']=merchant
+    result['shop_catalog']={k:{**CATALOG[k],'stock':n} for k,n in merchant['stock'].items() if k in CATALOG and n>0} if merchant else {}
     result['art_enabled']=bool(os.getenv('LORELESS_ART')=='1')
     result['mine']=[int(k) for k,v in s['owners'].items() if v==pid]
     result['claimed']=sorted(int(k) for k in s['owners'])
@@ -405,7 +453,8 @@ def memory_context(s):
     # Prioritize current location, open quests and recently seen records.
     def latest(records,n):
         return sorted(records.values(),key=lambda x:x.get('turn',0),reverse=True)[:n]
-    return {'location':w['location'],'locations':latest(w['locations'],5),'npcs':latest(w['npcs'],6),
+    world_defaults(s)
+    return {'day':w['day'],'hour':w['hour'],'location':w['location'],'local_merchant':local_merchant(s),'locations':latest(w['locations'],5),'npcs':latest(w['npcs'],6),
             'quests':sorted(w['quests'].values(),key=lambda x:(x['status']!='active',-x['turn']))[:6],
             'facts':w['facts'][-5:],'events':w['events'][-4:],'party_notes':w.get('party_notes',[])[-5:]}
 def memory_id(name): return ' '.join(name.casefold().split())
@@ -435,8 +484,7 @@ def merge_memory(s,proposal,turn):
         loc=clean(loc,80); rid=memory_id(loc)
         if rid in w['locations'] or len(w['locations'])<80:
             rec=w['locations'].setdefault(rid,{'name':loc,'description':''}); rec['turn']=turn
-            if memory_id(w['location'])!=rid: rec['visits']=rec.get('visits',0)+1
-            w['location']=rec['name']
+            visit_location(s,rec['name'],[])
     for key,limit in [('facts',100),('events',120)]:
         rows=proposal.get(key,[])
         if not isinstance(rows,list): continue
@@ -479,7 +527,7 @@ class Handler(BaseHTTPRequestHandler):
         return True
     def do_GET(self):
         if self.path=='/api/health':
-            if self.allowed(): self.reply(200,{'model':MODEL,'version':'0.9.8','mode':'private-multiplayer'})
+            if self.allowed(): self.reply(200,{'model':MODEL,'version':'0.9.9','mode':'private-multiplayer'})
             return
         if self.path.startswith('/api/live/'):
             if not self.allowed(): return
@@ -660,7 +708,17 @@ class Handler(BaseHTTPRequestHandler):
                         self.reply(403,{'error':'Choose your own character'}); return
                     p=s['players'][index]; op=d.get('op'); item=d.get('item','')
                     c=s['combat']; spec=catalog(s).get(item) if isinstance(item,str) else None
-                    if op in ('gift','gift_gold','drop','pickup','offer','accept_trade','decline_trade','cancel_trade'):
+                    if op=='travel':
+                        if c or live_snapshot(s['id']).get('phase')=='awaiting_roll':raise ValueError('Finish combat or pending roll first')
+                        if index!=turn_info(s):raise ValueError('Only the active player may travel')
+                        w=world_defaults(s);key=d.get('destination');old=memory_id(w['location'])
+                        if not isinstance(key,str) or key==old or key not in w['locations'] or not w['locations'][key].get('visited'):raise ValueError('Choose a previously visited location')
+                        if sorted([old,key]) not in w['routes']:raise ValueError('No known direct route; travel via a connected location or describe exploration to the DM')
+                        effects=[];visit_location(s,w['locations'][key]['name'],effects);tick_world(s,3)
+                        if secrets.randbelow(100)<15:
+                            s['combat']=new_encounter(s,['Roadside marauder']);effects.append('A hostile encounter begins on arrival!')
+                        message=' '.join(effects);s['turn']+=1;advance_turn(s,index);clear_live(s['id'])
+                    elif op in ('gift','gift_gold','drop','pickup','offer','accept_trade','decline_trade','cancel_trade'):
                         if c:raise ValueError('Manage trades outside combat')
                         if live_snapshot(s['id']).get('phase')=='awaiting_roll':raise ValueError('Finish pending roll first')
                         qty=d.get('quantity',1);price=d.get('price',0)
@@ -721,12 +779,17 @@ class Handler(BaseHTTPRequestHandler):
                         p['hp']=p['max_hp']; p['energy']=p['max_energy']; message=p['name']+' rests at camp and recovers.'
                     elif op=='buy':
                         if c: raise ValueError('Shop is unavailable during combat')
-                        if item not in CATALOG or not spec or p['gold']<spec['price']: raise ValueError('Item unavailable or insufficient gold')
+                        merchant=local_merchant(s)
+                        if not merchant or not merchant['stock'].get(item,0) or item not in CATALOG or not spec or p['gold']<spec['price']: raise ValueError('Item unavailable or insufficient gold')
+                        merchant['stock'][item]-=1
                         p['gold']-=spec['price']; p['items'][item]=p['items'].get(item,0)+1
                         message=p['name']+' buys '+item+' for '+str(spec['price'])+' GP.'
                     elif op=='sell':
                         if c: raise ValueError('Shop is unavailable during combat')
+                        merchant=local_merchant(s)
+                        if not merchant:raise ValueError('Find a merchant first')
                         if not spec or not p['items'].get(item,0): raise ValueError('Item not owned or not sellable')
+                        if item in CATALOG:merchant['stock'][item]=merchant['stock'].get(item,0)+1
                         if item in p['equipment'].values() and p['items'][item]==1: raise ValueError('Unequip before selling the last copy')
                         price=spec['price']//2; p['gold']+=price; p['items'][item]-=1
                         message=p['name']+' sells '+item+' for '+str(price)+' GP.'
@@ -850,6 +913,7 @@ class Handler(BaseHTTPRequestHandler):
                         self.reply(409,{'error':'Only the current player may pass their turn'}); return
                     s['log'].append({'speaker':'System','text':s['players'][index]['name']+' passes their turn.'})
                     effects=[];combat_round(s,index,effects)
+                    tick_world(s)
                     for effect in effects:s['log'].append({'speaker':'System','text':effect})
                     s['turn']+=1; s['revision']+=1; advance_turn(s,index); save(s); clear_live(s['id'])
                     self.reply(200,public(s,self.pid)); return
@@ -961,6 +1025,8 @@ class Handler(BaseHTTPRequestHandler):
                     elif s['combat']:combat_round(s,index,effects)
                 if not combat and outcome in ('success','routine'):
                     apply_discovery(s,p,plan,effects)
+                    apply_world_plan(s,plan,effects)
+                tick_world(s)
                 context={'mechanical_effects':effects,'combat':s['combat'],'title':s['title'],'personality':s['mode'],'party':[{k:p.get(k) for k in ('name','species','role','ability','hp','energy','level')} for p in s['players']],'history':history_context(s),'world_memory':memory_context(s),'settings':settings,'difficulty_threshold':dc,'action':action,'acting_player':p['name'],'d20':die,'check':check,'modifier':bonus,'total':total,'energy_cost':energy_cost,'outcome':outcome}
                 messages=[{'role':'system','content':dm_prompt(settings)+coaching_prompt(s)},{'role':'user','content':json.dumps(context,ensure_ascii=False)}]
                 roll_event={'type':'no_roll','check':check,'outcome':outcome} if die is None else {'type':'roll','value':die,'outcome':outcome,'dc':dc,'bonus':bonus,'total':total,'check':check}
