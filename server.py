@@ -1,5 +1,5 @@
 """Local-only Loreless Realms AI host. Python 3.10+, standard library."""
-import json, os, secrets, threading, urllib.request, urllib.error, uuid, hashlib, hmac, time
+import json, os, secrets, threading, urllib.request, urllib.error, uuid, hashlib, hmac, time, sys, re, getpass
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -34,8 +34,53 @@ def host_token():
     return value
 TOKEN=host_token()
 SESSION_AGE=30*86400
+PROFILE_FILE=DATA/'player-profiles.json'
+PROFILE_LOCK=threading.Lock()
+# Separate signing secret: the shared game access code is not an identity signing key.
+SIGN_FILE=DATA/'session-secret.txt'
+if not SIGN_FILE.exists():
+    try:
+        with SIGN_FILE.open('x',encoding='ascii') as out: out.write(secrets.token_hex(32))
+    except FileExistsError: pass
+SIGN_KEY=SIGN_FILE.read_text(encoding='ascii').strip()
+if len(SIGN_KEY)!=64: raise SystemExit('Invalid session-secret.txt; restore from backup.')
+LOGIN_ATTEMPTS={}
+def profiles():
+    return json.loads(PROFILE_FILE.read_text(encoding='utf-8')) if PROFILE_FILE.exists() else {}
+def write_profiles(rows):
+    tmp=PROFILE_FILE.with_suffix('.tmp')
+    tmp.write_text(json.dumps(rows,indent=2),encoding='utf-8')
+    tmp.replace(PROFILE_FILE)
+def profile_name(name):
+    if not isinstance(name,str) or not re.fullmatch(r'[A-Za-z0-9_-]{3,24}',name): raise ValueError('Use 3–24 letters, numbers, underscores or hyphens for your player name')
+    return name.lower()
+def pin_digest(pin,salt):
+    return hashlib.pbkdf2_hmac('sha256',pin.encode(),bytes.fromhex(salt),200000).hex()
+def validate_pin(pin):
+    if not isinstance(pin,str) or not re.fullmatch(r'[0-9]{6,12}',pin): raise ValueError('Choose a personal PIN of 6–12 digits')
+def profile_login(name,pin,create):
+    key=profile_name(name); validate_pin(pin)
+    with PROFILE_LOCK:
+        rows=profiles()
+        if create:
+            if key in rows: raise ValueError('Player name already exists; sign in instead')
+            salt=secrets.token_hex(16)
+            row={'id':secrets.token_hex(16),'salt':salt,'pin_hash':pin_digest(pin,salt)}
+            rows[key]=row; write_profiles(rows); return row['id']
+        now=time.monotonic()
+        attempts=[t for t in LOGIN_ATTEMPTS.get(key,[]) if now-t<300]
+        if len(attempts)>=8: raise ValueError('Too many PIN attempts; retry in five minutes')
+        row=rows.get(key)
+        if not row or not hmac.compare_digest(row['pin_hash'],pin_digest(pin,row['salt'])):
+            LOGIN_ATTEMPTS[key]=attempts+[now]; raise ValueError('Player name or PIN incorrect')
+        LOGIN_ATTEMPTS.pop(key,None)
+        return row['id']
+def session_for(pid):
+    base=pid+'.'+str(int(time.time())+SESSION_AGE)
+    return base+'.'+signature(base)
+
 def signature(value):
-    return hmac.new(TOKEN.encode(),value.encode(),hashlib.sha256).hexdigest()
+    return hmac.new(SIGN_KEY.encode(),value.encode(),hashlib.sha256).hexdigest()
 def session_value():
     value=secrets.token_hex(16)+'.'+str(int(time.time())+SESSION_AGE)
     return value+'.'+signature(value)
@@ -43,7 +88,7 @@ def identity(value):
     try:
         pid,expiry,sig=value.split('.')
         if len(pid)!=32 or int(expiry)<time.time(): return None
-        return pid if hmac.compare_digest(sig,signature(pid+'.'+expiry)) else None
+        return pid if hmac.compare_digest(sig,signature(pid+'.'+expiry)) and any(row['id']==pid for row in profiles().values()) else None
     except (ValueError,TypeError): return None
 ATTRIBUTES=('strength','dexterity','constitution','intelligence','wisdom','charisma')
 SKILLS={'Athletics':'strength','Acrobatics':'dexterity','Stealth':'dexterity','Endurance':'constitution','Arcana':'intelligence','Investigation':'intelligence','Perception':'wisdom','Survival':'wisdom','Insight':'wisdom','Persuasion':'charisma','Deception':'charisma','Intimidation':'charisma'}
@@ -335,7 +380,7 @@ class Handler(BaseHTTPRequestHandler):
         return True
     def do_GET(self):
         if self.path=='/api/health':
-            if self.allowed(): self.reply(200,{'model':MODEL,'version':'0.9.3','mode':'private-multiplayer'})
+            if self.allowed(): self.reply(200,{'model':MODEL,'version':'0.9.4','mode':'private-multiplayer'})
             return
         if self.path.startswith('/api/live/'):
             if not self.allowed(): return
@@ -386,13 +431,8 @@ class Handler(BaseHTTPRequestHandler):
                 code=d.get('code','')
                 if not isinstance(code,str) or not hmac.compare_digest(code.encode(),TOKEN.encode()):
                     self.reply(401,{'error':'Access code rejected'}); return
-                # Reuse a valid identity when reauthenticating, preserving character claims.
-                prior=self.session()
-                value=session_value()
-                if prior:
-                    base=prior+'.'+str(int(time.time())+SESSION_AGE)
-                    value=base+'.'+signature(base)
-                self.reply(200,{'remembered':bool(d.get('remember'))},self.cookie(value,bool(d.get('remember')))); return
+                pid=profile_login(d.get('name',''),d.get('pin',''),d.get('create') is True)
+                self.reply(200,{'remembered':bool(d.get('remember'))},self.cookie(session_for(pid),bool(d.get('remember')))); return
             if self.path=='/api/logout':
                 self.reply(200,{'ok':True},self.cookie('',clear=True)); return
             if not self.allowed(): return
@@ -745,8 +785,54 @@ class Handler(BaseHTTPRequestHandler):
                     emit({'type':'error','error':'AI turn failed: '+str(e)})
             finally: LOCK.release()
         except (ValueError,KeyError,TypeError,AttributeError,FileNotFoundError) as e: self.reply(400,{'error':str(e)})
+def recover_campaign():
+    # Run locally with the game server stopped. Never exposed as an HTTP endpoint.
+    rows=profiles()
+    if not rows: raise SystemExit('Each player must create a profile in the game first.')
+    files=[]
+    for path in sorted(DATA.glob('*.json')):
+        if path==PROFILE_FILE: continue
+        try:
+            obj=json.loads(path.read_text(encoding='utf-8'))
+            if 'players' in obj and 'id' in obj: files.append(obj)
+        except (ValueError,OSError): continue
+    if not files: raise SystemExit('No campaign saves found.')
+    for i,obj in enumerate(files,1): print(f"{i}. {obj['title']} | Turn {obj['turn']} | "+', '.join(p['name'] for p in obj['players']))
+    choice=int(input('Campaign number: '))
+    if not 1<=choice<=len(files): raise SystemExit('Invalid selection.')
+    s=load(files[choice-1]['id'])
+    print('Available player profiles: '+', '.join(sorted(rows)))
+    owners={}
+    for i,p in enumerate(s['players']):
+        name=input(f"Profile for {p['name']} (blank to leave unclaimed): ").strip().lower()
+        if name:
+            if name not in rows: raise SystemExit('Unknown profile; no changes saved.')
+            if rows[name]['id'] in owners.values(): raise SystemExit('Use distinct profiles; no changes saved.')
+            owners[str(i)]=rows[name]['id']
+    host=input('Campaign creator profile (for settings and recovery): ').strip().lower()
+    if host not in rows: raise SystemExit('Unknown profile; no changes saved.')
+    print('Characters and campaign progress will be preserved. Only ownership and creator permissions change.')
+    if input('Type RECOVER to confirm: ')!='RECOVER': return
+    backup=DATA/(s['id']+'.before-recovery-'+str(time.time_ns())+'.bak')
+    backup.write_bytes((DATA/(s['id']+'.json')).read_bytes())
+    s['owners']=owners; s['lobby_host']=rows[host]['id']; s['revision']+=1
+    if s['phase']=='lobby': s['ready']=[i for i in s.get('ready',[]) if str(i) in owners]
+    save(s)
+    print('Recovery complete. Backup: '+str(backup))
+def reset_profile_pin():
+    key=profile_name(input('Player profile name: ').strip())
+    rows=profiles()
+    if key not in rows: raise SystemExit('Profile not found.')
+    pin=getpass.getpass('New personal PIN (6–12 digits): '); validate_pin(pin)
+    if pin!=getpass.getpass('Repeat PIN: '): raise SystemExit('PINs do not match.')
+    salt=secrets.token_hex(16); rows[key].update(salt=salt,pin_hash=pin_digest(pin,salt)); write_profiles(rows)
+    print('PIN changed; character ownership preserved. Existing signed sessions expire normally.')
 if __name__=='__main__':
-    print('Loreless Realms v0.9.3 — Oracle and two-round world memory')
+    if '--recover' in sys.argv:
+        recover_campaign(); sys.exit(0)
+    if '--reset-pin' in sys.argv:
+        reset_profile_pin(); sys.exit(0)
+    print('Loreless Realms v0.9.4 — persistent player profiles')
     print('Open http://127.0.0.1:8765')
     print('Host access code: '+TOKEN)
     print('Keep this window open. Do not expose port 8765 or Ollama to the public internet.')
