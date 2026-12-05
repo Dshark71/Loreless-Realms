@@ -118,8 +118,9 @@ ENCOUNTERS=[
 def catalog(s): return {**CATALOG,**s.get('loot_catalog',{})}
 def generate_loot(s,enemy):
     # Randomized, bounded mechanical loot; no model may directly set item stats.
-    rarity=secrets.choice(['Common','Common','Uncommon','Uncommon','Rare'])
-    tier={'Common':0,'Uncommon':1,'Rare':2}[rarity]
+    roll=secrets.randbelow(100)
+    tier=sum(roll>=x for x in (48,78,93,99))
+    rarity=['Common','Uncommon','Rare','Epic','Legendary'][tier]
     kind=secrets.choice(['weapon','armor','consumable'])
     base={'weapon':secrets.choice(['Blade','Staff','Hammer','Dagger']),
           'armor':secrets.choice(['Mail','Mantle','Shield']),
@@ -127,11 +128,19 @@ def generate_loot(s,enemy):
     name=secrets.choice(['Rift','Ember','Moon','Clockwork','Storm','Echo'])+' '+base+' of '+secrets.choice(['Resolve','Twilight','Fortune','Dawn','Mystery'])
     name+=' ['+secrets.token_hex(3)+']'
     spec={'kind':kind,'rarity':rarity,'price':12+12*tier,'description':'Recovered after defeating '+enemy+'.'}
-    if kind=='weapon': spec.update(damage=4+tier*2,bonus=tier)
-    elif kind=='armor': spec.update(guard=1+tier)
+    if kind=='weapon':
+        spec.update(damage=4+tier*2+secrets.randbelow(2),bonus=min(3,tier),element=secrets.choice(['Fire','Frost','Lightning','Arcane']) if tier>=2 else '',element_damage=max(0,tier-1),level_required=max(1,tier))
+        if tier>=3:spec.update(power='Arcane surge',power_damage=4+tier*2,power_cost=3)
+    elif kind=='armor': spec.update(guard=1+tier,level_required=max(1,tier))
     else: spec.update(heal=6+4*tier)
     s['loot_catalog'][name]=spec
     return name
+def transferable(p,item,qty):
+    return type(qty) is int and qty>0 and p['items'].get(item,0)>=qty and not (item in p['equipment'].values() and p['items'][item]==qty)
+def move_item(p,q,item,qty):
+    if not transferable(p,item,qty):raise ValueError('Not enough unequipped copies')
+    p['items'][item]-=qty;q['items'][item]=q['items'].get(item,0)+qty
+    sync_inventory(p);sync_inventory(q)
 def inventory_defaults(p):
     if 'items' not in p:
         items={}
@@ -202,6 +211,10 @@ def decide_check(s,p,action,requested):
     if p.get('ability') and p['energy']>=2: allowed.append('Signature ability')
     if p['energy']<p['max_energy']: allowed.append('Rest')
     if s['combat']: allowed.extend(['Combat attack','Defend','Flee'])
+    weapon=catalog(s).get(p['equipment'].get('weapon'),{})
+    if requested=='Item power':
+        if not s['combat'] or not weapon.get('power') or p['energy']<weapon['power_cost']:raise ValueError('Equip a magical weapon and have sufficient energy')
+        return requested,'Magical weapon power requires a combat check.',{}
     if s['combat'] and requested in ('Defend','Flee'): return requested,'Combat action requires a check.',{}
     if requested in ('Combat attack','Signature ability','Rest') and requested not in allowed:
         raise ValueError('That mechanical action is unavailable')
@@ -275,6 +288,8 @@ def advance_turn(s,index):
     s['turn_cursor']=next_player
 def normalize(s):
     s.setdefault('oracle',[])
+    s.setdefault('trade_offers',[])
+    s.setdefault('dropped_items',{})
     s.setdefault('dm_coaching',[])
     s.setdefault('test_rules',{})
     s.setdefault('memory_log_cursor',None)
@@ -295,6 +310,7 @@ def normalize(s):
     return s
 def public(s,pid):
     result=dict(s)
+    result['trade_offers']=[{k:v for k,v in o.items() if not k.endswith('_owner')} for o in s['trade_offers'] if pid in (o['seller_owner'],o['buyer_owner'])]
     result['test_mode']=test_mode(s)
     result['active_player']=turn_info(s) if s['phase']=='active' else None
     result['live_turn']=live_snapshot(s['id'])
@@ -463,7 +479,7 @@ class Handler(BaseHTTPRequestHandler):
         return True
     def do_GET(self):
         if self.path=='/api/health':
-            if self.allowed(): self.reply(200,{'model':MODEL,'version':'0.9.7','mode':'private-multiplayer'})
+            if self.allowed(): self.reply(200,{'model':MODEL,'version':'0.9.8','mode':'private-multiplayer'})
             return
         if self.path.startswith('/api/live/'):
             if not self.allowed(): return
@@ -644,7 +660,52 @@ class Handler(BaseHTTPRequestHandler):
                         self.reply(403,{'error':'Choose your own character'}); return
                     p=s['players'][index]; op=d.get('op'); item=d.get('item','')
                     c=s['combat']; spec=catalog(s).get(item) if isinstance(item,str) else None
-                    if op=='encounter':
+                    if op in ('gift','gift_gold','drop','pickup','offer','accept_trade','decline_trade','cancel_trade'):
+                        if c:raise ValueError('Manage trades outside combat')
+                        if live_snapshot(s['id']).get('phase')=='awaiting_roll':raise ValueError('Finish pending roll first')
+                        qty=d.get('quantity',1);price=d.get('price',0)
+                        if type(qty) is not int or not 1<=qty<=10000 or type(price) is not int or not 0<=price<=100000:raise ValueError('Invalid quantity or price')
+                        if op in ('gift','gift_gold','offer'):
+                            target=d.get('target')
+                            if type(target) is not int or not 0<=target<len(s['players']) or target==index or str(target) not in s['owners']:raise ValueError('Choose another claimed character')
+                            other=s['players'][target]
+                            if op=='gift_gold':
+                                if p['gold']<qty:raise ValueError('Insufficient gold')
+                                p['gold']-=qty;other['gold']+=qty;message=p['name']+' gives '+other['name']+' '+str(qty)+' GP.'
+                            elif op=='gift':
+                                move_item(p,other,item,qty);message=p['name']+' gives '+other['name']+' '+str(qty)+' x '+item+'.'
+                            else:
+                                if not transferable(p,item,qty):raise ValueError('Not enough unequipped copies')
+                                if len(s['trade_offers'])>=50:raise ValueError('Too many open offers')
+                                s['trade_offers'].append({'id':secrets.token_hex(8),'seller':index,'buyer':target,'item':item,'quantity':qty,'price':price,'seller_owner':s['owners'][str(index)],'buyer_owner':s['owners'][str(target)]})
+                                message=p['name']+' offers '+other['name']+' '+str(qty)+' x '+item+' for '+str(price)+' GP.'
+                        elif op in ('accept_trade','decline_trade','cancel_trade'):
+                            offer=next((o for o in s['trade_offers'] if o['id']==d.get('offer')),None)
+                            if not offer:raise ValueError('Offer no longer available')
+                            role='seller' if op=='cancel_trade' else 'buyer'
+                            if offer[role]!=index or offer[role+'_owner']!=self.pid:raise ValueError('Not your offer')
+                            if op=='accept_trade':
+                                if s['owners'].get(str(offer['seller']))!=offer['seller_owner']:raise ValueError('Seller ownership changed')
+                                seller=s['players'][offer['seller']]
+                                if p['gold']<offer['price']:raise ValueError('Insufficient gold')
+                                move_item(seller,p,offer['item'],offer['quantity'])
+                                p['gold']-=offer['price'];seller['gold']+=offer['price']
+                                message=p['name']+' buys '+offer['item']+' from '+seller['name']+' for '+str(offer['price'])+' GP.'
+                            else:message=p['name']+' closes a trade offer.'
+                            s['trade_offers'].remove(offer)
+                        else:
+                            location=s['world'].get('location') or 'Unmapped location'
+                            pile=s['dropped_items'].setdefault(location,{})
+                            if op=='drop':
+                                if not transferable(p,item,qty):raise ValueError('Not enough unequipped copies')
+                                p['items'][item]-=qty;pile[item]=pile.get(item,0)+qty
+                                message=p['name']+' drops '+str(qty)+' x '+item+'.'
+                            else:
+                                if pile.get(item,0)<qty:raise ValueError('Item no longer here')
+                                pile[item]-=qty;p['items'][item]=p['items'].get(item,0)+qty
+                                if not pile[item]:del pile[item]
+                                message=p['name']+' picks up '+str(qty)+' x '+item+'.'
+                    elif op=='encounter':
                         if c: raise ValueError('An encounter is already active')
                         if p['hp']<=0: raise ValueError('Recover health first')
                         n=d.get('encounter')
@@ -672,6 +733,7 @@ class Handler(BaseHTTPRequestHandler):
                     elif op=='equip':
                         if c: raise ValueError('Change equipment outside combat')
                         if not spec or spec['kind'] not in ('weapon','armor') or not p['items'].get(item,0): raise ValueError('Equipment not owned')
+                        if p['level']<spec.get('level_required',1):raise ValueError('Character level too low for this equipment')
                         p['equipment'][spec['kind']]=item; message=p['name']+' equips '+item+'.'
                     elif op=='unequip':
                         if c: raise ValueError('Change equipment outside combat')
@@ -844,6 +906,12 @@ class Handler(BaseHTTPRequestHandler):
                     if not combat: raise ValueError('Start an optional encounter first')
                     weapon=catalog(s).get(p['equipment'].get('weapon'),{})
                     bonus=modifier(p['attributes']['strength'])+weapon.get('bonus',0)
+                elif check=='Item power':
+                    weapon=catalog(s).get(p['equipment'].get('weapon'),{})
+                    if not combat or not weapon.get('power'):raise ValueError('No active magical weapon power')
+                    energy_cost=weapon['power_cost']
+                    if p['energy']<energy_cost:raise ValueError('Not enough energy')
+                    bonus=modifier(p['attributes']['strength'])+weapon.get('bonus',0)
                 elif check=='Signature ability':
                     if not p['ability']: raise ValueError('No signature ability defined')
                     energy_cost=2
@@ -867,12 +935,15 @@ class Handler(BaseHTTPRequestHandler):
                     elif check=='Flee':
                         if outcome=='success':
                             effects.append('The party retreats without rewards.');s['combat']=None
-                    elif check in ('Combat attack','Signature ability'):
+                    elif check in ('Combat attack','Signature ability','Item power'):
                         living=[e for e in combat['enemies'] if e['hp']>0]
                         target=next((e for e in living if e['id']==plan.get('target')),living[0] if living else None)
                         if target and outcome=='success':
                             weapon=catalog(s).get(p['equipment'].get('weapon'),{})
                             damage=(6 if check=='Signature ability' else weapon.get('damage',2))+max(0,modifier(p['attributes'][p['ability_attribute'] if check=='Signature ability' else 'strength']))
+                            if check=='Item power':damage+=weapon['power_damage'];effects.append(p['name']+' activates '+weapon['power']+'.')
+                            if check in ('Combat attack','Item power') and weapon.get('element_damage',0):
+                                damage+=weapon['element_damage'];effects.append(weapon['element']+' enchantment adds '+str(weapon['element_damage'])+' damage.')
                             if die==20:damage*=2;effects.append('Critical hit!')
                             target['hp']=max(0,target['hp']-damage);effects.append(target['name']+' takes '+str(damage)+' damage.')
                             if target['hp']==0:effects.append(target['name']+' is defeated.')
