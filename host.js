@@ -24,7 +24,7 @@ $('create').onclick=()=>task(async()=>{state=await json('/api/create',{title:$('
 $('load').onclick=()=>task(async()=>{state=await json('/api/campaign/'+encodeURIComponent($('resume').value.trim()));$('live').textContent='';render();status('Campaign loaded')});
 $('back').onclick=()=>task(async()=>{menu();await listCampaigns()});
 $('refresh').onclick=()=>task(async()=>{state=await json('/api/campaign/'+state.id);$('live').textContent='';render();status('Campaign refreshed')});
-async function submitRoll(request){$('live').textContent='';status('Dungeon Master is responding…');let complete=false;const r=await api('/api/turn',request);const reader=r.body.getReader(),decoder=new TextDecoder();let buffer='';try{while(true){const {value,done}=await reader.read();buffer+=decoder.decode(value||new Uint8Array(),{stream:!done});let nl;while((nl=buffer.indexOf('\n'))>=0){const line=buffer.slice(0,nl);buffer=buffer.slice(nl+1);if(!line.trim())continue;const e=JSON.parse(line);if(e.type==='roll'){await revealDie(e);$('live').textContent=e.check+': D20 '+e.value+' '+(e.bonus>=0?'+':'')+e.bonus+' = '+e.total+' (target '+e.dc+') — '+e.outcome+'\n\n';}if(e.type==='text')$('live').textContent+=e.text;if(e.type==='error')throw Error(e.error);if(e.type==='done'){state=e.state;complete=true;render();$('live').textContent='';$('action').value='';status('Turn saved')}}if(done)break}}finally{reader.releaseLock()}if(!complete)throw Error('Turn not confirmed. Refresh campaign before retrying.');}
+async function submitRoll(request){$('live').textContent='';status('Dungeon Master is responding…');let complete=false;const r=await api(request.nonce?'/api/roll':'/api/turn',request);if((r.headers.get('content-type')||'').includes('application/json')){const e=await r.json();if(e.type!=='check_required')throw Error('Unexpected action response');openRequestedDice({...request,check:e.check,nonce:e.nonce},e.reason);status('DM requests '+e.check);return}const reader=r.body.getReader(),decoder=new TextDecoder();let buffer='';try{while(true){const {value,done}=await reader.read();buffer+=decoder.decode(value||new Uint8Array(),{stream:!done});let nl;while((nl=buffer.indexOf('\n'))>=0){const line=buffer.slice(0,nl);buffer=buffer.slice(nl+1);if(!line.trim())continue;const e=JSON.parse(line);if(e.type==='roll'){await revealDie(e);$('live').textContent=e.check+': D20 '+e.value+' '+(e.bonus>=0?'+':'')+e.bonus+' = '+e.total+' (target '+e.dc+') — '+e.outcome+'\n\n';}if(e.type==='no_roll')$('live').textContent='No roll required.\n\n';if(e.type==='text')$('live').textContent+=e.text;if(e.type==='error')throw Error(e.error);if(e.type==='done'){state=e.state;complete=true;render();$('live').textContent='';$('action').value='';status('Turn saved')}}if(done)break}}finally{reader.releaseLock()}if(!complete)throw Error('Turn not confirmed. Refresh campaign before retrying.');}
 
 $('remember').checked=true;
 task(async()=>{try{await connect(true)}catch(e){status('Sign in to connect, or retry if the host is offline.')}});
@@ -109,12 +109,12 @@ for(const k of attributes)$('stat_'+k).addEventListener('change',()=>{dirty=true
 function checkBonus(p,c){if(c==='Combat attack')return mod(p.attributes.strength)+(state.catalog[p.equipment.weapon]?.bonus||0);if(c==='Signature ability')return mod(p.attributes[p.ability_attribute])+2+Math.floor((p.level-1)/4);if(c in skillMap)return mod(p.attributes[skillMap[c]])+(p.skills.includes(c)?2+Math.floor((p.level-1)/4):0);return attributes.includes(c)?mod(p.attributes[c]):0}
 function renderChecks(){
  const p=state.players[Number($('actor').value)],previous=$('check').value;
- const options=['Unmodified',...(state.combat?['Combat attack']:[]),...attributes,...Object.keys(skillMap),...(p?.ability?['Signature ability']:[]),'Rest'];
+ const options=['Auto','Unmodified',...(state.combat?['Combat attack']:[]),...attributes,...Object.keys(skillMap),...(p?.ability?['Signature ability']:[]),'Rest'];
  $('check').replaceChildren(...options.map(c=>new Option(c+(p?' ('+signed(checkBonus(p,c))+')':''),c)));
  if(options.includes(previous))$('check').value=previous;
  previewCheck();
 }
-function previewCheck(){const p=state?.players[Number($('actor').value)],c=$('check').value;$('checkPreview').textContent=!p||!state.mine.length?'Claim a character first':c==='Signature ability'?'Uses '+p.ability+'; costs 2 energy':c==='Rest'?'Successful breather restores 3 energy':'Roll modifier: '+signed(checkBonus(p,c))}
+function previewCheck(){const p=state?.players[Number($('actor').value)],c=$('check').value;$('checkPreview').textContent=!p||!state.mine.length?'Claim a character first':c==='Signature ability'?'Uses '+p.ability+'; costs 2 energy':c==='Rest'?'Successful breather restores 3 energy':c==='Auto'?'DM decides whether a roll is necessary':'Suggested check modifier: '+signed(checkBonus(p,c))}
 $('actor').onchange=()=>{renderChecks();renderMechanics();renderVisuals();renderTurn(currentLive)};$('check').onchange=previewCheck;
 
 const choose=a=>a[Math.floor(Math.random()*a.length)];
@@ -133,17 +133,28 @@ $('randomCharacter').onclick=()=>{
  dirty=true;status('Random character generated. Edit anything, then Save and ready.');
 };
 function resetDice(){clearInterval(diceTicker);diceTicker=null;pendingRoll=null;$('dieArt').classList.remove('rolling');$('rollDice').disabled=false;$('cancelDice').disabled=false;$('rollLabel').textContent='Tap to roll';$('dieFace').textContent='?';$('diceResult').textContent='';if($('diceDialog').open)$('diceDialog').close()}
+function openRequestedDice(request,reason){
+ if(!state||request.turn!==state.turn||!state.mine.includes(request.player))return;
+ pendingRoll=request;
+ const p=state.players[request.player],check=request.check;
+ $('diceAction').textContent=p.name+' · '+check+'\n'+request.action+'\n'+(reason||'DM requested this check.');
+ $('diceResult').textContent='Modifier '+signed(checkBonus(p,check))+' · target '+({Story:5,Easy:8,Normal:12,Hard:15,Brutal:18}[state.settings.difficulty]);
+ $('dieFace').textContent='?';$('rollLabel').textContent='Tap to roll';
+ $('cancelDice').textContent='Close (roll later)';
+ if(!$('diceDialog').open)$('diceDialog').showModal();
+}
 $('send').onclick=()=>{
- if(busy||pendingRoll||!state||state.phase!=='active'||!canAct())return;
- const action=$('action').value.trim();if(!action){status('Enter an action first');return}if(!state.mine.length){status('Claim a character first');return}
- const player=state.active_player;if($('actor').value!==String(player)){$('actor').value=String(player);renderChecks()}const check=$('check').value;
- pendingRoll={id:state.id,turn:state.turn,player,action,check};
- $('diceAction').textContent=state.players[player].name+' · '+check+'\n'+action;
- $('diceResult').textContent='Modifier '+signed(checkBonus(state.players[player],check))+' · target '+({Story:5,Easy:8,Normal:12,Hard:15,Brutal:18}[state.settings.difficulty]);
- $('dieFace').textContent='?';$('rollLabel').textContent='Tap to roll';$('diceDialog').showModal();
+ if(busy||!state||state.phase!=='active'||!canAct())return;
+ if(currentLive.phase==='awaiting_roll'){
+  openRequestedDice({id:state.id,turn:state.turn,player:state.active_player,action:currentLive.action,check:currentLive.check,nonce:currentLive.nonce},currentLive.reason);return;
+ }
+ const action=$('action').value.trim();if(!action){status('Enter an action first');return}
+ const player=state.active_player;
+ if($('actor').value!==String(player)){$('actor').value=String(player);renderChecks()}
+ task(()=>submitRoll({id:state.id,turn:state.turn,player,action,check:$('check').value}));
 };
-$('cancelDice').onclick=()=>{if(!busy)resetDice()};
-$('diceDialog').addEventListener('cancel',e=>{e.preventDefault();if(!busy)resetDice()});
+$('cancelDice').onclick=()=>{if(!busy){resetDice();renderTurn(currentLive)}};
+$('diceDialog').addEventListener('cancel',e=>{e.preventDefault();if(!busy){resetDice();renderTurn(currentLive)}});
 let rollStarted=0;
 const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 async function revealDie(e){
@@ -319,31 +330,31 @@ $('combatAct').onclick=()=>{if(!state?.combat||!canAct())return;selectView('stor
 
 let currentLive={};
 function canAct(){
- return !!(state&&state.phase==='active'&&state.active_player!==null&&state.mine.includes(state.active_player)&&!['narrating','remembering'].includes(currentLive.phase));
+ return !!(state&&state.phase==='active'&&state.active_player!==null&&state.mine.includes(state.active_player)&&!['deciding','narrating','remembering'].includes(currentLive.phase));
 }
 function renderTurn(live){
  if(!state||state.phase!=='active'||$('game').hidden)return;
  currentLive=live||{};
  const active=state.active_player,who=active===null?'No eligible player':state.players[active]?.name||'Unknown';
- const resolving=['narrating','remembering'].includes(currentLive.phase);
+ const resolving=['deciding','narrating','remembering'].includes(currentLive.phase);const waiting=currentLive.phase==='awaiting_roll'&&currentLive.turn===state.turn;
  const mine=state.mine.includes(active);
- $('turnBanner').textContent='Round '+state.round+' · '+(resolving?(currentLive.name||who)+(currentLive.phase==='remembering'?' — saving world memory':' — action resolving'):mine?'Your turn: '+who:who+'’s turn');
+ $('turnBanner').textContent='Round '+state.round+' · '+(resolving?(currentLive.name||who)+(currentLive.phase==='remembering'?' — saving world memory':currentLive.phase==='deciding'?' — DM evaluating action':' — action resolving'):mine?'Your turn: '+who:who+'’s turn');
  const order=$('turnOrder');order.replaceChildren();
  state.players.forEach((p,i)=>{const el=node('span','turn-chip'+(i===active?' current':''),p.name+(p.hp<=0?' (down)':!state.claimed.includes(i)?' (unclaimed)':''));order.append(el)});
  if(mine&&$('actor').value!==String(active)&&!busy&&!pendingRoll){$('actor').value=String(active);renderChecks();renderMechanics();renderVisuals()}
  const allowed=canAct()&&!busy&&!pendingRoll;
- for(const id of ['send','passTurn','action','check'])$(id).disabled=!allowed;
+ $('send').disabled=!allowed;$('passTurn').disabled=!allowed;$('action').disabled=!allowed||waiting;$('check').disabled=!allowed||waiting;$('send').textContent=waiting&&mine?'Open requested dice roll':'Submit action to DM';
  $('combatAct').disabled=!allowed||!state.combat;
- $('turnHint').textContent=resolving?'Waiting for the Dungeon Master to finish.':mine?'You may act or pass.':'Wait for your character’s turn.';
+ $('turnHint').textContent=resolving?'Waiting for the Dungeon Master to finish.':waiting?(mine?'DM requests '+currentLive.check+'. Roll or pass.':'Waiting for '+who+' to roll.'):mine?'You may act or pass.':'Wait for your character’s turn.';
  const show=!!currentLive.phase&&currentLive.turn>=state.turn-(resolving?1:0);
  $('sharedLive').hidden=!show;
  if(show){
  $('sharedSpeaker').textContent=(currentLive.name||'Player')+' · LIVE ACTION';
  $('sharedAction').textContent=currentLive.action||'';
  const e=currentLive.roll;
- $('sharedRoll').textContent=e?e.check+': D20 '+e.value+' '+signed(e.bonus)+' = '+e.total+' (target '+e.dc+') — '+e.outcome:'';
+ $('sharedRoll').textContent=e?.type==='no_roll'?'No roll required':e?e.check+': D20 '+e.value+' '+signed(e.bonus)+' = '+e.total+' (target '+e.dc+') — '+e.outcome:waiting?'DM requests '+currentLive.check+' — '+(currentLive.reason||''):'';
  $('sharedText').textContent=(currentLive.text||'').replace(/\s*\[voice:[^\]]+\]/gi,'');
- $('sharedPhase').textContent=currentLive.error||(currentLive.phase==='remembering'?'Narration complete · updating world memory':currentLive.phase==='narrating'?'Dungeon Master is narrating…':'');
+ $('sharedPhase').textContent=currentLive.error||(currentLive.phase==='remembering'?'Narration complete · updating world memory':currentLive.phase==='narrating'?'Dungeon Master is narrating…':currentLive.phase==='deciding'?'DM is deciding whether a roll is needed…':waiting?'Waiting for dice roll':'');
  }
 }
 $('passTurn').onclick=()=>{if(!canAct()||busy||pendingRoll)return;task(async()=>{state=await json('/api/pass',{id:state.id,turn:state.turn});$('action').value='';render();status('Turn passed')})};
