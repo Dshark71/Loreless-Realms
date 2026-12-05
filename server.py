@@ -92,6 +92,7 @@ def character_defaults(p):
     p.setdefault('level',1+max(0,p.get('xp',0))//100)
     p.setdefault('max_hp',max(20,p.get('hp',20)))
     p.setdefault('max_energy',max(10,p.get('energy',10)))
+    p.setdefault('portrait','')
     p.setdefault('path','');p.setdefault('talents',[]);p.setdefault('attribute_points',max(0,p['level']-1));p.setdefault('talent_points',max(0,p['level']-1));p.setdefault('companion','');p.setdefault('custom_spell','');p.setdefault('custom_effect','burning')
     return p
 def modifier(score): return (score-10)//2
@@ -106,7 +107,7 @@ def character_sheet(d):
     if ability_attr not in ATTRIBUTES: raise ValueError('Invalid signature ability attribute')
     hp=20+2*modifier(attrs['constitution'])
     energy=10
-    return {'path':'','talents':[],'attribute_points':0,'talent_points':0,'companion':'','custom_spell':'','custom_effect':'burning','attributes':dict(attrs),'skills':skills,'background':clean(d.get('background',''),300),'appearance':clean(d.get('appearance',''),250),'ability_attribute':ability_attr,'level':1,'max_hp':hp,'hp':hp,'max_energy':energy,'energy':energy}
+    return {'portrait':'','path':'','talents':[],'attribute_points':0,'talent_points':0,'companion':'','custom_spell':'','custom_effect':'burning','attributes':dict(attrs),'skills':skills,'background':clean(d.get('background',''),300),'appearance':clean(d.get('appearance',''),250),'ability_attribute':ability_attr,'level':1,'max_hp':hp,'hp':hp,'max_energy':energy,'energy':energy}
 CATALOG={
  'Weapon':{'kind':'weapon','price':10,'damage':4,'bonus':0},
  'Iron sword':{'kind':'weapon','price':25,'damage':6,'bonus':1},
@@ -459,7 +460,7 @@ def art_subject(s,kind,key):
         i=int(key)
         if not 0<=i<len(s['players']): raise ValueError('Invalid character')
         p=s['players'][i]
-        return 'Fantasy RPG character portrait, '+', '.join(str(p.get(k,'')) for k in ('name','species','role','appearance'))
+        return 'Original fantasy RPG head and shoulders character portrait, expressive face, ornate costume, atmospheric painted lighting, '+', '.join(str(p.get(k,'')) for k in ('name','species','role','appearance'))
     if kind=='item' and key in catalog(s):
         return 'Fantasy RPG inventory item illustration, isolated object, '+key+', '+catalog(s)[key].get('description','')
     if kind=='scene':
@@ -600,7 +601,7 @@ class Handler(BaseHTTPRequestHandler):
         return True
     def do_GET(self):
         if self.path=='/api/health':
-            if self.allowed(): self.reply(200,{'model':MODEL,'version':'0.12.0','mode':'private-multiplayer'})
+            if self.allowed(): self.reply(200,{'model':MODEL,'version':'0.13.0','mode':'private-multiplayer'})
             return
         if self.path.startswith('/api/live/'):
             if not self.allowed(): return
@@ -658,23 +659,31 @@ class Handler(BaseHTTPRequestHandler):
             if not self.allowed(): return
             if self.path=='/api/art':
                 if os.getenv('LORELESS_ART')!='1':
-                    self.reply(503,{'error':'Optional local art engine not enabled. Read-aloud and gameplay still work.'}); return
+                    self.reply(503,{'error':'Optional local art engine not enabled. Gameplay still works.'}); return
                 if not ART_LOCK.acquire(blocking=False):
                     self.reply(409,{'error':'Artwork generator busy'}); return
                 try:
-                    s=load(d['id']); kind=clean(d.get('kind',''),20); key=clean(d.get('key',''),150)
-                    prompt=art_subject(s,kind,key); digest=art_key(prompt)
-                    folder=DATA/'art'; folder.mkdir(exist_ok=True); path=folder/(digest+'.png')
-                    if not path.exists():
-                        # Share compute lock with AI turns to avoid concurrent GPU-heavy jobs.
-                        if not LOCK.acquire(blocking=False):
-                            self.reply(409,{'error':'Dungeon Master busy; try artwork later'}); return
-                        try: generate_art(prompt,path)
-                        finally: LOCK.release()
-                    self.reply(200,{'url':'/api/art/'+digest,'key':digest}); return
+                    if not LOCK.acquire(blocking=False):
+                        self.reply(409,{'error':'Dungeon Master busy; try artwork later'}); return
+                    try:
+                        s=load(d['id']); kind=clean(d.get('kind',''),20); key=clean(d.get('key',''),150)
+                        if kind=='character':
+                            index=int(key)
+                            if s['owners'].get(str(index))!=self.pid:raise ValueError('Generate artwork for your own character')
+                            key=str(index)
+                        elif self.pid not in s['owners'].values():raise ValueError('Claim a character first')
+                        if live_snapshot(s['id']).get('phase')=='awaiting_roll':raise ValueError('Finish or pass the pending roll first')
+                        prompt=art_subject(s,kind,key);digest=art_key(prompt)
+                        folder=DATA/'art';folder.mkdir(exist_ok=True);path=folder/(digest+'.png')
+                        if not path.exists():generate_art(prompt,path)
+                        if kind=='character':
+                            s['players'][index]['portrait']=digest
+                            s['revision']+=1;save(s)
+                        self.reply(200,{'url':'/api/art/'+digest,'key':digest});return
+                    finally:LOCK.release()
                 except Exception as e:
-                    self.reply(503,{'error':'Artwork unavailable: '+str(e)[:200]}); return
-                finally: ART_LOCK.release()
+                    self.reply(503,{'error':'Artwork unavailable: '+str(e)[:200]});return
+                finally:ART_LOCK.release()
             if self.path=='/api/campaign/delete':
                 if not LOCK.acquire(blocking=False):
                     self.reply(409,{'error':'Wait until the current action finishes'}); return
@@ -1228,7 +1237,7 @@ if __name__=='__main__':
         recover_campaign(); sys.exit(0)
     if '--delete-campaign' in sys.argv:
         archive_campaign(); sys.exit(0)
-    print('Loreless Realms v0.12.0 — Illustrated Inventory')
+    print('Loreless Realms v0.13.0 — Character Gallery')
     print('Open http://127.0.0.1:8765')
     print('Host access code: '+TOKEN)
     print('Keep this window open. Do not expose port 8765 or Ollama to the public internet.')
