@@ -359,6 +359,25 @@ def advance_turn(s,index):
         s['round']=s.get('round',1)+1
         next_player=eligible[0] if eligible else 0
     s['turn_cursor']=next_player
+def atlas_layout(w):
+    # Stable schematic coordinates. They represent connections, not actual geographic distances.
+    coords=w.setdefault('atlas',{})
+    locations=w['locations']
+    for key in list(coords):
+        if key not in locations:del coords[key]
+    pending=sorted((k for k in locations if k not in coords),key=lambda k:(locations[k].get('turn',0),k))
+    for key in pending:
+        if not coords:coords[key]=[0,0];continue
+        linked=[e[1] if e[0]==key else e[0] for e in w['routes'] if isinstance(e,list) and len(e)==2 and key in e]
+        anchor=next((coords[k] for k in linked if k in coords),[0,0])
+        used={tuple(p) for p in coords.values()}
+        seed=int(hashlib.sha256(key.encode()).hexdigest()[:8],16)
+        candidates=[]
+        for radius in range(1,20):
+            candidates=[(anchor[0]+x,anchor[1]+y) for x in range(-radius,radius+1) for y in range(-radius,radius+1) if max(abs(x),abs(y))==radius and (anchor[0]+x,anchor[1]+y) not in used]
+            if candidates:break
+        coords[key]=list(candidates[seed%len(candidates)])
+    return coords
 def world_defaults(s):
     w=s['world']
     w.setdefault('hour',8);w.setdefault('day',1);w.setdefault('routes',[]);w.setdefault('merchants',{})
@@ -367,6 +386,7 @@ def world_defaults(s):
         key=memory_id(w['location']);w['locations'].setdefault(key,{'name':w['location'],'turn':s.get('turn',0),'description':''})
     for l in w['locations'].values():l.setdefault('visited',bool(l.get('visits',0)))
     if w.get('location'):w['locations'][memory_id(w['location'])]['visited']=True
+    atlas_layout(w)
     return w
 def tick_world(s,hours=1):
     w=world_defaults(s);total=w['hour']+hours
@@ -383,6 +403,7 @@ def visit_location(s,name,effects):
     if old!=key:
         rec['visits']=rec.get('visits',0)+1;effects.append('Party arrives at '+rec['name']+'.')
     rec['visited']=True;rec['turn']=s['turn'];w['location']=rec['name']
+    atlas_layout(w)
 def local_merchant(s):
     w=world_defaults(s);return w['merchants'].get(memory_id(w.get('location','')))
 def apply_world_plan(s,plan,effects):
@@ -418,6 +439,7 @@ def normalize(s):
     s.setdefault('loot_catalog',{})
     s.setdefault('art',{})
     s.setdefault('scene_art',{})
+    s.setdefault('location_art',{})
     s.setdefault('enemy_art',{})
     s.setdefault('item_art',{})
     s.setdefault('combat',None)
@@ -470,6 +492,10 @@ def art_subject(s,kind,key):
         entries=[e['text'] for e in s['log'] if e['speaker']=='Dungeon Master']
         if not entries: raise ValueError('Start the adventure first')
         return 'Wide cinematic fantasy environment painting, atmospheric lighting, location: '+s['world']['location']+', scene: '+entries[-1][:650]
+    if kind=='location':
+        loc=s['world']['locations'].get(key)
+        if not loc:raise ValueError('Unknown location')
+        return 'Wide atmospheric fantasy landscape painting of '+loc['name']+', '+loc.get('description','')+', no labels or map text'
     if kind=='enemy':
         enemy=next((e for e in (s['combat'] or {}).get('enemies',[]) if e['id']==key),None)
         if not enemy:raise ValueError('Enemy is no longer in the encounter')
@@ -577,6 +603,7 @@ def merge_memory(s,proposal,turn):
                 row=clean(row,280)
                 if row not in w[key]: w[key].append(row)
         w[key]=w[key][-limit:]
+    atlas_layout(w)
     w['memory_turn']=turn
 def extract_memory(s,action,narration,effects):
     # Separate bounded JSON extraction after narration; failure never cancels the turn.
@@ -611,7 +638,7 @@ class Handler(BaseHTTPRequestHandler):
         return True
     def do_GET(self):
         if self.path=='/api/health':
-            if self.allowed(): self.reply(200,{'model':MODEL,'version':'0.14.0','mode':'private-multiplayer'})
+            if self.allowed(): self.reply(200,{'model':MODEL,'version':'0.15.0','mode':'private-multiplayer'})
             return
         if self.path.startswith('/api/live/'):
             if not self.allowed(): return
@@ -685,12 +712,13 @@ class Handler(BaseHTTPRequestHandler):
                         if live_snapshot(s['id']).get('phase')=='awaiting_roll':raise ValueError('Finish or pass the pending roll first')
                         prompt=art_subject(s,kind,key);digest=art_key(prompt)
                         folder=DATA/'art';folder.mkdir(exist_ok=True);path=folder/(digest+'.png')
-                        if not path.exists():generate_art(prompt,path,kind in ('scene','battle'))
+                        if not path.exists():generate_art(prompt,path,kind in ('scene','battle','location'))
                         changed=True
                         if kind=='character':s['players'][index]['portrait']=digest
                         elif kind=='scene':
                             s['scene_art'][str(s['turn'])]={'key':digest,'location':s['world']['location']}
                             while len(s['scene_art'])>80:del s['scene_art'][next(iter(s['scene_art']))]
+                        elif kind=='location':s['location_art'][key]=digest
                         elif kind=='enemy':
                             enemy=next(e for e in s['combat']['enemies'] if e['id']==key)
                             s['enemy_art'][enemy['name']]=digest
@@ -1257,7 +1285,7 @@ if __name__=='__main__':
         recover_campaign(); sys.exit(0)
     if '--delete-campaign' in sys.argv:
         archive_campaign(); sys.exit(0)
-    print('Loreless Realms v0.14.0 — Living Scenes')
+    print('Loreless Realms v0.15.0 — World Atlas')
     print('Open http://127.0.0.1:8765')
     print('Host access code: '+TOKEN)
     print('Keep this window open. Do not expose port 8765 or Ollama to the public internet.')
