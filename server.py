@@ -79,6 +79,8 @@ def identity(value):
 ATTRIBUTES=('strength','dexterity','constitution','intelligence','wisdom','charisma')
 SKILLS={'Athletics':'strength','Acrobatics':'dexterity','Stealth':'dexterity','Endurance':'constitution','Arcana':'intelligence','Investigation':'intelligence','Perception':'wisdom','Survival':'wisdom','Insight':'wisdom','Persuasion':'charisma','Deception':'charisma','Intimidation':'charisma'}
 DEFAULT_STATS=dict(zip(ATTRIBUTES,(15,14,13,12,10,8)))
+PATHS={'Warrior':{'attribute':'strength','ability':'Power strike','effect':'damage'},'Mage':{'attribute':'intelligence','ability':'Flame bolt','effect':'burning'},'Rogue':{'attribute':'dexterity','ability':'Venom strike','effect':'poisoned'},'Guardian':{'attribute':'constitution','ability':'Frost ward','effect':'frozen'},'Healer':{'attribute':'wisdom','ability':'Mending light','effect':'heal'},'Bard':{'attribute':'charisma','ability':'Inspiring song','effect':'energy'}}
+TALENTS={'Might':{'level':2,'requires':None},'Greater might':{'level':4,'requires':'Might'},'Resilience':{'level':2,'requires':None},'Greater resilience':{'level':4,'requires':'Resilience'},'Focus':{'level':2,'requires':None},'Greater focus':{'level':4,'requires':'Focus'},'Companion bond':{'level':3,'requires':None}}
 def character_defaults(p):
     p.setdefault('attributes',dict(DEFAULT_STATS))
     p.setdefault('skills',[])
@@ -88,6 +90,7 @@ def character_defaults(p):
     p.setdefault('level',1+max(0,p.get('xp',0))//100)
     p.setdefault('max_hp',max(20,p.get('hp',20)))
     p.setdefault('max_energy',max(10,p.get('energy',10)))
+    p.setdefault('path','');p.setdefault('talents',[]);p.setdefault('attribute_points',max(0,p['level']-1));p.setdefault('talent_points',max(0,p['level']-1));p.setdefault('companion','');p.setdefault('custom_spell','');p.setdefault('custom_effect','burning')
     return p
 def modifier(score): return (score-10)//2
 def character_sheet(d):
@@ -101,7 +104,7 @@ def character_sheet(d):
     if ability_attr not in ATTRIBUTES: raise ValueError('Invalid signature ability attribute')
     hp=20+2*modifier(attrs['constitution'])
     energy=10
-    return {'attributes':dict(attrs),'skills':skills,'background':clean(d.get('background',''),300),'appearance':clean(d.get('appearance',''),250),'ability_attribute':ability_attr,'level':1,'max_hp':hp,'hp':hp,'max_energy':energy,'energy':energy}
+    return {'path':'','talents':[],'attribute_points':0,'talent_points':0,'companion':'','custom_spell':'','custom_effect':'burning','attributes':dict(attrs),'skills':skills,'background':clean(d.get('background',''),300),'appearance':clean(d.get('appearance',''),250),'ability_attribute':ability_attr,'level':1,'max_hp':hp,'hp':hp,'max_energy':energy,'energy':energy}
 CATALOG={
  'Weapon':{'kind':'weapon','price':10,'damage':4,'bonus':0},
  'Iron sword':{'kind':'weapon','price':25,'damage':6,'bonus':1},
@@ -168,7 +171,7 @@ def normalize_combat(c):
     if c:
         c.setdefault('participants',[]); c.setdefault('acted',[]); c.setdefault('defending',[]); c.setdefault('battle_round',1)
         for i,e in enumerate(c['enemies']):
-            e.setdefault('id',str(i)); e.setdefault('ability','Heavy strike'); e.setdefault('boss',False)
+            e.setdefault('statuses',{});e.setdefault('id',str(i)); e.setdefault('ability','Heavy strike'); e.setdefault('boss',False)
         combat_summary(c)
     return c
 def new_encounter(s,names,boss=False):
@@ -181,8 +184,19 @@ def new_encounter(s,names,boss=False):
 def award_xp(p,amount,effects):
     old=p['level']; p['xp']+=amount; p['level']=1+p['xp']//100
     if p['level']>old:
-        gain=4*(p['level']-old); p['max_hp']+=gain; p['hp']+=gain
+        levels=p['level']-old;gain=4*levels; p['max_hp']+=gain; p['hp']+=gain
+        p['attribute_points']+=levels;p['talent_points']+=levels
         effects.append(p['name']+' reached level '+str(p['level'])+'!')
+def finish_encounter(s,combat,effects):
+    participants=sorted(set(combat['participants'])|set(eligible_players(s)))
+    if not participants:s['combat']=None;return
+    share,remainder=divmod(combat['reward'],len(participants))
+    for pos,i in enumerate(participants):
+        member=s['players'][i];gold=share+(pos<remainder)
+        member['gold']+=gold;award_xp(member,20,effects)
+        loot=generate_loot(s,combat['name']);member['items'][loot]=member['items'].get(loot,0)+1;sync_inventory(member)
+        effects.append(member['name']+' receives '+str(gold)+' GP and '+loot+'.')
+    effects.append('Encounter won: party rewards distributed.');s['combat']=None
 def combat_round(s,index,effects):
     c=s['combat']
     if not c:return
@@ -193,6 +207,13 @@ def combat_round(s,index,effects):
     for enemy in c['enemies']:
         eligible=eligible_players(s)
         if enemy['hp']<=0 or not eligible:continue
+        statuses=enemy.setdefault('statuses',{})
+        for status in ('burning','poisoned'):
+            if statuses.get(status,0)>0:
+                enemy['hp']=max(0,enemy['hp']-2);statuses[status]-=1;effects.append(enemy['name']+' takes 2 '+status+' damage.')
+        if enemy['hp']<=0:continue
+        if statuses.get('frozen',0)>0:
+            statuses['frozen']-=1;effects.append(enemy['name']+' is frozen and loses its attack.');continue
         target=secrets.choice(eligible); p=s['players'][target]
         roll=secrets.randbelow(20)+1; armor=catalog(s).get(p['equipment'].get('armor'),{})
         dc=10+armor.get('guard',0)+(4 if target in c['defending'] else 0)
@@ -200,11 +221,13 @@ def combat_round(s,index,effects):
             effects.append(enemy['name']+' misses '+p['name']+' (D20 '+str(roll)+').');continue
         special=enemy['boss'] and c['battle_round']%3==0
         damage=max(1,enemy['attack']*(2 if roll==20 or special else 1)-armor.get('guard',0))
+        damage=max(1,damage-(1 if p['path']=='Guardian' else 0)-(1 if 'Resilience' in p['talents'] else 0)-(1 if 'Greater resilience' in p['talents'] else 0))
         if target in c['defending']:damage=max(1,damage//2)
         p['hp']=max(0,p['hp']-damage)
         effects.append(enemy['name']+(' uses '+enemy['ability'] if special else ' attacks')+' '+p['name']+' for '+str(damage)+' damage (D20 '+str(roll)+').')
-    c['acted']=[];c['defending']=[];c['battle_round']+=1
-    if not eligible_players(s):
+    c['acted']=[];c['defending']=[];c['battle_round']+=1;combat_summary(c)
+    if c['hp']==0:finish_encounter(s,c,effects)
+    elif not eligible_players(s):
         effects.append('Party defeated. Recover at camp before continuing.');s['combat']=None
 def campaign_opening(s):
     # Original modular openings, varied independently of the model's sampling.
@@ -253,6 +276,9 @@ def decide_check(s,p,action,requested):
     if p['energy']<p['max_energy']: allowed.append('Rest')
     if s['combat']: allowed.extend(['Combat attack','Defend','Flee'])
     weapon=catalog(s).get(p['equipment'].get('weapon'),{})
+    if requested in ('Path ability','Custom spell'):
+        if not s['combat'] or not p['path'] or p['energy']<3 or (requested=='Custom spell' and not p['custom_spell']):raise ValueError('Choose a path and have 3 energy; custom spells must be learned')
+        return requested,'Class ability requires a combat check.',{}
     if requested=='Item power':
         if not s['combat'] or not weapon.get('power') or p['energy']<weapon['power_cost']:raise ValueError('Equip a magical weapon and have sufficient energy')
         return requested,'Magical weapon power requires a combat check.',{}
@@ -398,6 +424,7 @@ def normalize(s):
 def public(s,pid):
     result=dict(s)
     result['trade_offers']=[{k:v for k,v in o.items() if not k.endswith('_owner')} for o in s['trade_offers'] if pid in (o['seller_owner'],o['buyer_owner'])]
+    result['paths']=PATHS;result['talent_catalog']=TALENTS
     result['test_mode']=test_mode(s)
     result['active_player']=turn_info(s) if s['phase']=='active' else None
     result['live_turn']=live_snapshot(s['id'])
@@ -568,7 +595,7 @@ class Handler(BaseHTTPRequestHandler):
         return True
     def do_GET(self):
         if self.path=='/api/health':
-            if self.allowed(): self.reply(200,{'model':MODEL,'version':'0.9.9','mode':'private-multiplayer'})
+            if self.allowed(): self.reply(200,{'model':MODEL,'version':'0.10.0','mode':'private-multiplayer'})
             return
         if self.path.startswith('/api/live/'):
             if not self.allowed(): return
@@ -736,7 +763,31 @@ class Handler(BaseHTTPRequestHandler):
                         self.reply(403,{'error':'Choose your own character'}); return
                     p=s['players'][index]; op=d.get('op'); item=d.get('item','')
                     c=s['combat']; spec=catalog(s).get(item) if isinstance(item,str) else None
-                    if op=='travel':
+                    if op in ('choose_path','attribute','talent','companion','learn_spell'):
+                        if c or live_snapshot(s['id']).get('phase')=='awaiting_roll':raise ValueError('Develop characters outside combat')
+                        if op=='choose_path':
+                            if p['path'] or item not in PATHS:raise ValueError('Choose one permanent path')
+                            p['path']=item;message=p['name']+' chooses the '+item+' path.'
+                        elif op=='attribute':
+                            if item not in ATTRIBUTES or p['attribute_points']<1 or p['attributes'][item]>=20:raise ValueError('No available point or attribute is at 20')
+                            p['attribute_points']-=1;p['attributes'][item]+=1;message=p['name']+' increases '+item+'.'
+                        elif op=='talent':
+                            talent=TALENTS.get(item)
+                            if not talent or item in p['talents'] or p['talent_points']<1 or p['level']<talent['level'] or (talent['requires'] and talent['requires'] not in p['talents']):raise ValueError('Talent requirements not met')
+                            p['talents'].append(item);p['talent_points']-=1
+                            if item in ('Focus','Greater focus'):p['max_energy']+=2;p['energy']+=2
+                            message=p['name']+' unlocks '+item+'.'
+                        elif op=='companion':
+                            if 'Companion bond' not in p['talents']:raise ValueError('Unlock Companion bond first')
+                            p['companion']=clean(item,60);message=p['name']+' sets companion to '+(p['companion'] or 'none')+'.'
+                        else:
+                            if p['level']<2 or not p['path']:raise ValueError('Reach level 2 and choose a path')
+                            effect=d.get('effect')
+                            if effect not in ('burning','poisoned','frozen'):raise ValueError('Choose a supported spell effect')
+                            name=clean(item,60)
+                            if not name:raise ValueError('Name your spell')
+                            p['custom_spell']=name;p['custom_effect']=effect;message=p['name']+' learns '+name+'.'
+                    elif op=='travel':
                         if c or live_snapshot(s['id']).get('phase')=='awaiting_roll':raise ValueError('Finish combat or pending roll first')
                         if index!=turn_info(s):raise ValueError('Only the active player may travel')
                         w=world_defaults(s);key=d.get('destination');old=memory_id(w['location'])
@@ -978,7 +1029,7 @@ class Handler(BaseHTTPRequestHandler):
                     set_live(s['id'],turn=s['turn'],player=index,name=p['name'],action=action,roll=None,text='',phase='deciding',error='',reason='',check='',nonce='')
                     try:
                         check,reason,plan=decide_check(s,p,action,requested)
-                        plan['target']=d.get('target','')
+                        plan['target']=d.get('target','');plan['ally']=d.get('ally')
                     except ValueError:
                         clear_live(s['id']); raise
                     if check!='No roll':
@@ -998,6 +1049,10 @@ class Handler(BaseHTTPRequestHandler):
                     if not combat: raise ValueError('Start an optional encounter first')
                     weapon=catalog(s).get(p['equipment'].get('weapon'),{})
                     bonus=modifier(p['attributes']['strength'])+weapon.get('bonus',0)
+                elif check in ('Path ability','Custom spell'):
+                    if not combat or not p['path'] or p['energy']<3:raise ValueError('Ability unavailable')
+                    if check=='Custom spell' and not p['custom_spell']:raise ValueError('Learn a spell first')
+                    energy_cost=3;bonus=modifier(p['attributes'][PATHS[p['path']]['attribute']])+2
                 elif check=='Item power':
                     weapon=catalog(s).get(p['equipment'].get('weapon'),{})
                     if not combat or not weapon.get('power'):raise ValueError('No active magical weapon power')
@@ -1027,12 +1082,21 @@ class Handler(BaseHTTPRequestHandler):
                     elif check=='Flee':
                         if outcome=='success':
                             effects.append('The party retreats without rewards.');s['combat']=None
-                    elif check in ('Combat attack','Signature ability','Item power'):
+                    elif check in ('Path ability','Custom spell') and outcome=='success' and check=='Path ability' and PATHS[p['path']]['effect'] in ('heal','energy'):
+                        ally_index=plan.get('ally');ally=s['players'][ally_index] if type(ally_index) is int and 0<=ally_index<len(s['players']) and str(ally_index) in s['owners'] else p
+                        if PATHS[p['path']]['effect']=='heal':ally['hp']=min(ally['max_hp'],ally['hp']+8);effects.append(p['name']+' uses Mending light on '+ally['name']+'.')
+                        else:ally['energy']=min(ally['max_energy'],ally['energy']+4);effects.append(p['name']+' inspires '+ally['name']+'.')
+                    elif check in ('Combat attack','Signature ability','Item power','Path ability','Custom spell'):
                         living=[e for e in combat['enemies'] if e['hp']>0]
                         target=next((e for e in living if e['id']==plan.get('target')),living[0] if living else None)
                         if target and outcome=='success':
                             weapon=catalog(s).get(p['equipment'].get('weapon'),{})
                             damage=(6 if check=='Signature ability' else weapon.get('damage',2))+max(0,modifier(p['attributes'][p['ability_attribute'] if check=='Signature ability' else 'strength']))
+                            if check in ('Path ability','Custom spell'):
+                                effect=PATHS[p['path']]['effect'] if check=='Path ability' else p['custom_effect'];damage=6+max(0,modifier(p['attributes'][PATHS[p['path']]['attribute']]))
+                                if effect in ('burning','poisoned','frozen'):target.setdefault('statuses',{})[effect]=1 if effect=='frozen' else 2
+                                effects.append(p['name']+' uses '+(PATHS[p['path']]['ability'] if check=='Path ability' else p['custom_spell'])+'.')
+                            damage+=int('Might' in p['talents'])+int('Greater might' in p['talents'])+int(p['path']=='Warrior' and check=='Combat attack')+int(bool(p['companion']))
                             if check=='Item power':damage+=weapon['power_damage'];effects.append(p['name']+' activates '+weapon['power']+'.')
                             if check in ('Combat attack','Item power') and weapon.get('element_damage',0):
                                 damage+=weapon['element_damage'];effects.append(weapon['element']+' enchantment adds '+str(weapon['element_damage'])+' damage.')
@@ -1042,14 +1106,7 @@ class Handler(BaseHTTPRequestHandler):
                         elif die==1:effects.append('Critical miss!')
                     combat_summary(combat)
                     if s['combat'] and combat['hp']==0:
-                        participants=sorted(set(combat['participants'])|set(eligible_players(s)))
-                        share,remainder=divmod(combat['reward'],len(participants))
-                        for pos,i in enumerate(participants):
-                            member=s['players'][i]; gold=share+(pos<remainder)
-                            member['gold']+=gold;award_xp(member,20,effects)
-                            loot=generate_loot(s,combat['name']);member['items'][loot]=member['items'].get(loot,0)+1;sync_inventory(member)
-                            effects.append(member['name']+' receives '+str(gold)+' GP and '+loot+'.')
-                        effects.append('Encounter won: party rewards distributed.');s['combat']=None
+                        finish_encounter(s,combat,effects)
                     elif s['combat']:combat_round(s,index,effects)
                 if not combat and outcome in ('success','routine'):
                     apply_discovery(s,p,plan,effects)
@@ -1079,13 +1136,8 @@ class Handler(BaseHTTPRequestHandler):
                     for effect in effects: s['log'].append({'speaker':'System','text':effect})
                     p['energy']-=energy_cost
                     if check=='Rest' and outcome=='success': p['energy']=min(p['max_energy'],p['energy']+3)
-                    old_level=p['level']
-                    p['xp']+=0 if die is None else (10 if outcome=='success' else 5)
-                    p['level']=1+p['xp']//100
-                    if p['level']>old_level:
-                        gain=4*(p['level']-old_level)
-                        p['max_hp']+=gain; p['hp']+=gain
-                        s['log'].append({'speaker':'System','text':p['name']+' reached level '+str(p['level'])+'! Maximum HP increased by '+str(gain)+'.'})
+                    level_effects=[];award_xp(p,0 if die is None else (10 if outcome=='success' else 5),level_effects)
+                    for effect in level_effects:s['log'].append({'speaker':'System','text':effect})
                     s['turn']+=1; s['revision']+=1; advance_turn(s,index)
                     # Save the completed turn first, even if the extra model call fails.
                     save(s)
