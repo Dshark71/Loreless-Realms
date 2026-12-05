@@ -11,7 +11,7 @@ function menu(){stopSpeech();document.body.classList.remove('in-adventure');$('s
 async function listCampaigns(){const entries=await json('/api/campaigns');const box=$('saved');box.replaceChildren();if(!entries.length){box.textContent='No saved adventures yet.';return}for(const e of entries){const b=document.createElement('button');b.textContent=e.title+' · '+(e.phase==='lobby'?'Open lobby':'Turn '+e.turn)+' · '+e.players.join(', ');b.onclick=()=>task(async()=>{state=await json('/api/campaign/'+encodeURIComponent(e.id));$('live').textContent='';render();status('Campaign loaded')});const row=document.createElement('div');row.className='saved-campaign-row';row.append(b);if(e.can_delete){const del=document.createElement('button');del.type='button';del.className='delete-campaign';del.textContent='Delete';del.setAttribute('aria-label','Delete '+e.title);del.onclick=()=>{if(!confirm('Delete "'+e.title+'" from saved adventures? A recovery copy will remain on the host.'))return;task(async()=>{await json('/api/campaign/delete',{id:e.id,confirm:e.id});if(state?.id===e.id){state=null;menu()}if(storage.get(LAST)===e.id)storage.remove(LAST);await listCampaigns();status('Campaign deleted from active list')})};row.append(del)}box.append(row)}}
 async function connect(resume=false){
 if(!resume){const code=$('token').value.trim(),name=$('profileName').value.trim();if(!code){status('Enter your host access code');return}if(!name){status('Enter your unique player username');return}await json('/api/login',{code,name,remember:$('remember').checked});if($('remember').checked)storage.set('lr-profile-name',name);$('token').value='';}
-const health=await json('/api/health');if(health.version!=='0.9.4')throw Error('Update host to v0.9.4');storage.remove(KEY);$('forget').hidden=false;menu();status('Host connected · '+health.model+' · v0.9.4'+(!resume&&$('remember').checked?' · persistent login requested':''));await listCampaigns();
+const health=await json('/api/health');if(health.version!=='0.9.5')throw Error('Update host to v0.9.5');storage.remove(KEY);$('forget').hidden=false;menu();status('Host connected · '+health.model+' · v0.9.5'+(!resume&&$('remember').checked?' · persistent login requested':''));await listCampaigns();
 const invite=new URLSearchParams(location.search).get('campaign');const last=invite||(resume&&storage.get(LAST));if(last){try{state=await json('/api/campaign/'+encodeURIComponent(last));render();status('Adventure resumed')}catch(e){status(e.message)}}
 }
 $('forget').onclick=()=>task(async()=>{stopSpeech();await json('/api/logout',{});storage.remove(KEY);storage.remove(LAST);storage.remove('lr-profile-name');state=null;$('token').value='';$('remember').checked=false;$('setup').hidden=true;$('game').hidden=true;$('lobby').hidden=true;$('forget').hidden=true;status('Disconnected on this device')});
@@ -375,7 +375,8 @@ $('passTurn').onclick=()=>{if(!canAct()||busy||pendingRoll)return;task(async()=>
 let oracleKey='',oracleRendered='',oracleBusy=false;
 function renderOracle(){
  if(!state||state.phase!=='active')return;
- if(oracleKey!==state.id){oracleKey=state.id;oracleRendered='';$('oraclePanel').hidden=true;$('oracleToggle').setAttribute('aria-expanded','false');$('oracleQuestion').value='';$('oracleStatus').textContent=''}
+ $('testCoach').hidden=!state.test_mode;
+ if(oracleKey!==state.id){oracleKey=state.id;oracleRendered='';$('coachMode').checked=true;$('oraclePanel').hidden=true;$('oracleToggle').setAttribute('aria-expanded','false');$('oracleQuestion').value='';$('oracleStatus').textContent=''}
  const history=state.oracle||[],signature=JSON.stringify(history);
  if(signature!==oracleRendered){
   oracleRendered=signature;const box=$('oracleHistory');box.replaceChildren();
@@ -388,7 +389,7 @@ $('oracleSend').onclick=async()=>{
  if(oracleBusy||!state||!state.mine.length)return;
  const cid=state.id,question=$('oracleQuestion').value.trim();if(!question)return;
  oracleBusy=true;$('oracleSend').disabled=true;$('oracleStatus').textContent='The Oracle is listening…';
- try{const next=await json('/api/oracle',{id:cid,question});if(state?.id===cid){if(next.revision>=state.revision)state=next;$('oracleQuestion').value='';$('oracleStatus').textContent='Answer shared with the party.';renderOracle()}}
+ try{const next=await json('/api/oracle',{id:cid,question,coach:!!state.test_mode&&$('coachMode').checked});if(state?.id===cid){if(next.revision>=state.revision)state=next;$('oracleQuestion').value='';$('oracleStatus').textContent='Answer shared with the party.';render()}}
  catch(e){if(state?.id===cid)$('oracleStatus').textContent=e.message}
  finally{oracleBusy=false;if(state?.id===cid)renderOracle()}
 };
