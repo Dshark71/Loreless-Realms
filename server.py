@@ -174,7 +174,7 @@ def gather_material(s,p,choice):
     if not loc:raise ValueError('Explore a location first')
     key=loc+'|'+choice
     if p['gathered'].get(key)==w['day']:raise ValueError('This resource is depleted for you until the next in-game day')
-    material=secrets.choice(GATHER_TYPES[choice]);qty=1+secrets.randbelow(2)
+    region=local_civilization(s) or {};material=secrets.choice(GATHER_TYPES[choice]);qty=1+secrets.randbelow(2)+int(choice in region.get('resources',[]))
     p['gathered'][key]=w['day'];p['items'][material]=p['items'].get(material,0)+qty
     if choice=='Search arcane deposits' and secrets.randbelow(100)<20:
         gem=secrets.choice([k for k,v in MATERIALS.items() if v.get('element')]);p['items'][gem]=p['items'].get(gem,0)+1
@@ -326,6 +326,8 @@ def finish_encounter(s,combat,effects):
         if any(e.get('boss') for e in combat['enemies']) or secrets.randbelow(100)<10:
             gem=secrets.choice([k for k,v in MATERIALS.items() if v.get('element')]);member['items'][gem]=member['items'].get(gem,0)+1;effects.append(member['name']+' finds '+gem+'.')
         sync_inventory(member)
+        contract=member.get('contract')
+        if contract and contract['kind']=='bounty':contract['progress']=min(contract['quantity'],contract['progress']+1)
     effects.append('Encounter won: party rewards distributed.');s['combat']=None
 def combat_round(s,index,effects):
     c=s['combat']
@@ -531,6 +533,99 @@ def atlas_layout(w):
             if candidates:break
         coords[key]=list(candidates[seed%len(candidates)])
     return coords
+FACTIONS={
+ 'Iron Accord':{'description':'Smiths, miners and defenders of trade roads.','material':'Iron ore','rival':'Verdant Circle'},
+ 'Verdant Circle':{'description':'Herbalists, scouts and guardians of wild places.','material':'Healing herb','rival':'Iron Accord'},
+ 'Astral Collegium':{'description':'Scholars, enchanters and explorers of magical ruins.','material':'Arcane dust','rival':'Free Caravan'},
+ 'Free Caravan':{'description':'Independent merchants, messengers and adventurers.','material':'Timber','rival':'Astral Collegium'}
+}
+REGIONS={
+ 'Highlands':{'resources':['Mine ore','Collect hides'],'faction':'Iron Accord'},
+ 'Woodlands':{'resources':['Collect timber','Forage herbs','Collect hides'],'faction':'Verdant Circle'},
+ 'Arcane ruins':{'resources':['Search arcane deposits','Mine ore'],'faction':'Astral Collegium'},
+ 'Trade settlement':{'resources':['Collect timber','Forage herbs'],'faction':'Free Caravan'},
+ 'Frontier':{'resources':['Collect hides','Forage herbs','Mine ore'],'faction':'Free Caravan'}
+}
+def region_type(location):
+    words=(location.get('name','')+' '+location.get('description','')).lower()
+    if re.search(r'\b(mine|mines|mining|mountain|mountains|quarry|forge|highland)\b',words):return 'Highlands'
+    if re.search(r'\b(forest|woods|woodland|grove|jungle|swamp)\b',words):return 'Woodlands'
+    if re.search(r'\b(ruin|ruins|temple|archive|arcane|portal|observatory|crypt)\b',words):return 'Arcane ruins'
+    if re.search(r'\b(town|village|city|market|bazaar|inn|harbor|docks|settlement|station)\b',words):return 'Trade settlement'
+    return 'Frontier'
+def civilization_defaults(w):
+    w.setdefault('civilization',{'day':w['day'],'settlements':{},'bulletins':[]})
+    civ=w['civilization']
+    for key,loc in w['locations'].items():
+        if not loc.get('visited'):continue
+        if key not in civ['settlements']:
+            region=region_type(loc);spec=REGIONS[region]
+            civ['settlements'][key]={'region':region,'faction':spec['faction'],'prosperity':50,'market':100,'event':'Quiet trading day','resources':list(spec['resources'])}
+    return civ
+def faction_defaults(p):
+    p.setdefault('faction','');p.setdefault('faction_rep',{});p.setdefault('contract',None);p.setdefault('contracts_done',0);p.setdefault('contract_claim_day',{})
+def local_civilization(s):
+    w=world_defaults(s)
+    return w['civilization']['settlements'].get(memory_id(w.get('location','')))
+def faction_change(p,faction,amount):
+    rep=p['faction_rep'];rep[faction]=max(-100,min(100,rep.get(faction,0)+amount))
+def market_price(s,p,item,selling=False):
+    base=catalog(s)[item]['price'];region=local_civilization(s) or {}
+    factor=region.get('market',100);standing=p.get('faction_rep',{}).get(region.get('faction',''),0)
+    discount=max(-10,min(10,standing//5))
+    # Buy and sell spread always prevents immediate profitable round trips.
+    return max(1,(base*factor*(45 if selling else 100-discount)+9999)//10000)
+def restock_merchant(m):
+    for item,spec in CATALOG.items():
+        target=4 if spec.get('material') else 3 if spec['kind']=='consumable' else 1
+        m['stock'][item]=max(m['stock'].get(item,0),target)
+def civilization_day(s):
+    w=s['world'];civ=civilization_defaults(w)
+    if civ['day']>=w['day']:return
+    civ['day']=w['day']
+    for key,region in civ['settlements'].items():
+        event,market,change=secrets.choice([('Trade caravan arrives',85,4),('Supply shortage',125,-4),('Local festival',95,5),('Road repairs',105,2),('Quiet trading day',100,0)])
+        region.update(event=event,market=market,prosperity=max(0,min(100,region['prosperity']+change)))
+        if key in w['merchants']:restock_merchant(w['merchants'][key])
+        name=w['locations'][key]['name'];civ['bulletins'].append({'day':w['day'],'location':name,'text':event})
+    civ['bulletins']=civ['bulletins'][-40:]
+def contract_offer(s,p):
+    region=local_civilization(s)
+    if not region:return None
+    w=s['world'];loc=memory_id(w['location']);faction=region['faction']
+    if p['contract_claim_day'].get(loc)==w['day']:return None
+    # Stable daily offer, no rerolling by refreshing the page.
+    seed=int(hashlib.sha256((loc+str(w['day'])).encode()).hexdigest()[:8],16)
+    if seed%2:
+        item=FACTIONS[faction]['material'];return {'kind':'delivery','location':loc,'faction':faction,'item':item,'quantity':3,'reward':20,'xp':15,'progress':0,'title':'Supply delivery: '+item}
+    return {'kind':'bounty','location':loc,'faction':faction,'quantity':1,'reward':25,'xp':20,'progress':0,'title':'Defeat a hostile encounter'}
+def civilization_action(s,p,op,item):
+    region=local_civilization(s)
+    if not region:raise ValueError('Discover a region first')
+    if op=='join_faction':
+        if item!=region['faction'] or p['faction']:raise ValueError('Join the local faction only if unaffiliated')
+        p['faction']=item;faction_change(p,item,5);return p['name']+' joins '+item+'.'
+    if op=='leave_faction':
+        if not p['faction']:raise ValueError('No faction membership')
+        old=p['faction'];p['faction']='';faction_change(p,old,-5);return p['name']+' leaves '+old+'.'
+    if op=='accept_contract':
+        if p['contract']:raise ValueError('Complete or abandon your current contract')
+        offer=contract_offer(s,p)
+        if not offer:raise ValueError('No contract available today')
+        p['contract']=offer;p['contract_claim_day'][offer['location']]=s['world']['day'];return p['name']+' accepts '+offer['title']+'.'
+    contract=p['contract']
+    if not contract:raise ValueError('No active contract')
+    if op=='abandon_contract':
+        p['contract']=None;faction_change(p,contract['faction'],-2);return p['name']+' abandons the contract.'
+    if op=='complete_contract':
+        if contract['location']!=memory_id(s['world']['location']):raise ValueError('Return to the issuing region')
+        if contract['kind']=='delivery':pay_materials(p,{contract['item']:contract['quantity']},0)
+        elif contract['progress']<contract['quantity']:raise ValueError('Bounty not yet complete')
+        p['gold']+=contract['reward'];effects=[];award_xp(p,contract['xp'],effects)
+        faction_change(p,contract['faction'],8);faction_change(p,FACTIONS[contract['faction']]['rival'],-2)
+        region['prosperity']=min(100,region['prosperity']+2);p['contracts_done']+=1;p['contract']=None
+        return p['name']+' completes '+contract['title']+' and earns '+str(contract['reward'])+' GP. '+' '.join(effects)
+    raise ValueError('Unknown civilization action')
 def world_defaults(s):
     w=s['world']
     w.setdefault('hour',8);w.setdefault('day',1);w.setdefault('routes',[]);w.setdefault('merchants',{})
@@ -540,10 +635,12 @@ def world_defaults(s):
     for l in w['locations'].values():l.setdefault('visited',bool(l.get('visits',0)))
     if w.get('location'):w['locations'][memory_id(w['location'])]['visited']=True
     atlas_layout(w)
+    civilization_defaults(w)
     return w
 def tick_world(s,hours=1):
     w=world_defaults(s);total=w['hour']+hours
     w['day']+=total//24;w['hour']=total%24
+    civilization_day(s)
 def visit_location(s,name,effects):
     w=world_defaults(s);key=memory_id(name);old=memory_id(w.get('location',''))
     if key not in w['locations']:
@@ -600,7 +697,7 @@ def normalize(s):
     s.setdefault('combat',None)
     normalize_combat(s['combat'])
     for p in s['players']: inventory_defaults(p)
-    for p in s['players']: character_defaults(p);crafting_defaults(p)
+    for p in s['players']: character_defaults(p);crafting_defaults(p);faction_defaults(p)
     s.setdefault('settings',dm_settings({},s.get('mode','Classic')))
     s.setdefault('phase','active')
     s.setdefault('owners',{})
@@ -619,10 +716,12 @@ def public(s,pid):
     result['initiative_order']=combat_initiative(s) if s.get('combat') else []
     result['live_turn']=public_live(s['id'])
     result['catalog']=catalog(s);result['recipes']=RECIPES;result['materials']=MATERIALS;result['gather_types']=GATHER_TYPES
-    result['encounters']=ENCOUNTERS
+    result['encounters']=ENCOUNTERS;result['factions']=FACTIONS;result['local_civilization']=local_civilization(s)
+    result['contract_offers']={str(i):contract_offer(s,p) for i,p in enumerate(s['players']) if not p.get('contract') and p.get('contract_claim_day') is not None}
     merchant=local_merchant(s)
     result['local_merchant']=merchant
-    result['shop_catalog']={k:{**CATALOG[k],'stock':n} for k,n in merchant['stock'].items() if k in CATALOG and n>0} if merchant else {}
+    customer=next((p for i,p in enumerate(s['players']) if s['owners'].get(str(i))==pid),None)
+    result['shop_catalog']={k:{**CATALOG[k],'stock':n,'price':market_price(s,customer,k) if customer else CATALOG[k]['price']} for k,n in merchant['stock'].items() if k in CATALOG and n>0} if merchant else {}
     result['art_enabled']=art_config()['enabled'];result['art_quality']='calibrated'
     result['auto_art_pending']=auto_candidates(s)[:12]
     result['art_activity']=art_state()
@@ -974,7 +1073,7 @@ class Handler(BaseHTTPRequestHandler):
         return True
     def do_GET(self):
         if self.path=='/api/health':
-            if self.allowed(): self.reply(200,{'model':MODEL,'version':'0.21.0','mode':'private-multiplayer'})
+            if self.allowed(): self.reply(200,{'model':MODEL,'version':'0.22.0','mode':'private-multiplayer'})
             return
         if self.path.startswith('/api/live/'):
             if not self.allowed(): return
@@ -1169,7 +1268,10 @@ class Handler(BaseHTTPRequestHandler):
                     p=s['players'][index]; op=d.get('op'); item=d.get('item','')
                     c=s['combat']; spec=catalog(s).get(item) if isinstance(item,str) else None
                     if live_snapshot(s['id']).get('phase')=='awaiting_roll':raise ValueError('Finish or pass the pending dice roll before changing inventory or character state')
-                    if op in ('gather','craft','upgrade','socket','enchant'):
+                    if op in ('join_faction','leave_faction','accept_contract','abandon_contract','complete_contract'):
+                        if c or p['hp']<=0:raise ValueError('Civilization actions require a conscious character outside combat')
+                        message=civilization_action(s,p,op,item)
+                    elif op in ('gather','craft','upgrade','socket','enchant'):
                         if c or p['hp']<=0:raise ValueError('Workshop actions require a conscious character outside combat')
                         if op=='gather':message=gather_material(s,p,item)
                         elif op=='craft':
@@ -1295,10 +1397,12 @@ class Handler(BaseHTTPRequestHandler):
                     elif op=='buy':
                         if c: raise ValueError('Shop is unavailable during combat')
                         merchant=local_merchant(s)
-                        if not merchant or not merchant['stock'].get(item,0) or item not in CATALOG or not spec or p['gold']<spec['price']: raise ValueError('Item unavailable or insufficient gold')
+                        if not merchant or not merchant['stock'].get(item,0) or item not in CATALOG or not spec:raise ValueError('Item unavailable')
+                        price=market_price(s,p,item)
+                        if p['gold']<price:raise ValueError('Insufficient gold')
                         merchant['stock'][item]-=1
-                        p['gold']-=spec['price']; p['items'][item]=p['items'].get(item,0)+1
-                        message=p['name']+' buys '+item+' for '+str(spec['price'])+' GP.'
+                        p['gold']-=price;p['items'][item]=p['items'].get(item,0)+1
+                        message=p['name']+' buys '+item+' for '+str(price)+' GP.'
                     elif op=='sell':
                         if c: raise ValueError('Shop is unavailable during combat')
                         merchant=local_merchant(s)
@@ -1306,7 +1410,7 @@ class Handler(BaseHTTPRequestHandler):
                         if not spec or not p['items'].get(item,0): raise ValueError('Item not owned or not sellable')
                         if item in CATALOG:merchant['stock'][item]=merchant['stock'].get(item,0)+1
                         if item in p['equipment'].values() and p['items'][item]==1: raise ValueError('Unequip before selling the last copy')
-                        price=spec['price']//2; p['gold']+=price; p['items'][item]-=1
+                        price=market_price(s,p,item,True);p['gold']+=price;p['items'][item]-=1
                         message=p['name']+' sells '+item+' for '+str(price)+' GP.'
                     elif op=='equip':
                         if c: raise ValueError('Change equipment outside combat')
@@ -1722,7 +1826,7 @@ if __name__=='__main__':
         recover_campaign(); sys.exit(0)
     if '--delete-campaign' in sys.argv:
         archive_campaign(); sys.exit(0)
-    print('Loreless Realms v0.21.0 — Local Art Engine')
+    print('Loreless Realms v0.22.0 — Local Art Engine')
     print('Open http://127.0.0.1:8765')
     print('Host access code: '+TOKEN)
     print('Keep this window open. Do not expose port 8765 or Ollama to the public internet.')
