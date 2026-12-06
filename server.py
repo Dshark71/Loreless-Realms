@@ -359,6 +359,118 @@ def sync_inventory(p):
     p['inventory']=[name+(' x'+str(n) if n>1 else '') for name,n in p['items'].items() if n>0]
 TRAINING_FILE=DATA/'dm-training-lessons.json'
 TRAINING_CATEGORIES=('Dialogue','Dice','Quest','Story','Inventory','Combat','Agency','Continuity','General')
+def human_dm(s):
+    return s.get('settings',{}).get('dm_control')=='Human'
+def ai_slots(s):
+    return s.get('ai_players',[])
+def active_slots(s):
+    return sorted((set(int(k) for k in s.get('owners',{}))|set(ai_slots(s)))-set(s.get('inactive_players',[])))
+def new_party_character(name,role='Adventurer'):
+    p={'name':name,'species':'Human','role':role,'ability':'Resourceful strike','xp':0,'gold':50,'inventory':['Travel pack','Weapon','Healing potion x2'],**character_sheet({})}
+    inventory_defaults(p);character_defaults(p);crafting_defaults(p);faction_defaults(p);companion_defaults(p)
+    return p
+def party_manage(s,d):
+    op=d.get('op')
+    if s.get('combat') or s.get('human_pending') or live_snapshot(s['id']).get('phase')=='awaiting_roll':raise ValueError('Finish combat and pending actions before changing the party')
+    if op=='add':
+        if len(s['players'])>=12 or len([i for i in range(len(s['players'])) if i not in s['inactive_players']])>=6:raise ValueError('Maximum six available slots and twelve saved character records')
+        name=clean(d.get('name',''),60)
+        if not name:raise ValueError('Enter a character name')
+        if any(p['name'].casefold()==name.casefold() for p in s['players']):raise ValueError('Choose a distinct character name')
+        i=len(s['players']);s['players'].append(new_party_character(name,clean(d.get('role','Adventurer'),60) or 'Adventurer'))
+        if d.get('ai') is True:s['ai_players'].append(i)
+        message=name+' joins the roster.'
+    else:
+        i=d.get('player')
+        if type(i) is not int or not 0<=i<len(s['players']):raise ValueError('Invalid character slot')
+        if op=='ai':
+            if i in s['inactive_players']:raise ValueError('Restore the character first')
+            s['owners'].pop(str(i),None)
+            if i not in s['ai_players']:s['ai_players'].append(i)
+            message=s['players'][i]['name']+' is now AI-controlled.'
+        elif op=='human':
+            if i in s['ai_players']:s['ai_players'].remove(i)
+            message=s['players'][i]['name']+' is available for human control.'
+        elif op=='deactivate':
+            if i in s['inactive_players']:raise ValueError('Already inactive')
+            s['inactive_players'].append(i);s['owners'].pop(str(i),None)
+            if i in s['ai_players']:s['ai_players'].remove(i)
+            message=s['players'][i]['name']+' leaves the active party; character preserved.'
+        elif op=='restore':
+            if i not in s['inactive_players']:raise ValueError('Already available')
+            if len(s['players'])-len(s['inactive_players'])>=6:raise ValueError('Maximum six available slots')
+            s['inactive_players'].remove(i);message=s['players'][i]['name']+' is available to rejoin.'
+        else:raise ValueError('Unknown party operation')
+    if s['phase']=='lobby':
+        s['ready']=[i for i in s.get('ready',[]) if i in active_slots(s) and i not in s['ai_players']]
+    else:s['log'].append({'speaker':'System','text':message})
+    s['revision']+=1
+def human_submit(s,index,action):
+    if s.get('human_pending'):raise ValueError('The Dungeon Master must resolve the current action first')
+    s['human_pending']={'player':index,'action':action,'turn':s['turn']}
+    s['log'].append({'speaker':s['players'][index]['name'],'text':action});s['revision']+=1
+def ai_adventurer_action(s,index):
+    p=s['players'][index]
+    prompt='You are ONE adventurer in a tabletop RPG, not the Dungeon Master. Speak or attempt exactly one action in first person. Never narrate success, control another character, assign loot, invent a quest or request a specific dice outcome. Respond to the latest scene. Return only JSON {"action":"your attempted action or spoken words"}.'
+    ctx={'character':{k:p.get(k) for k in ('name','species','role','ability','hp','energy','inventory','background')},'location':s['world']['location'],'recent':s['log'][-10:],'quests':list(s['world']['quests'].values())[-5:],'enemies':[e['name'] for e in s['combat']['enemies'] if e['hp']>0] if s.get('combat') else []}
+    obj=dm_model_json([{'role':'system','content':prompt},{'role':'user','content':json.dumps(ctx,ensure_ascii=False)}],{'chaos':2},250)
+    action=clean(obj.get('action',''),500)
+    if not action:raise ValueError('AI produced no action')
+    return action
+def human_resolve(s,d):
+    pending=s.get('human_pending')
+    if not pending or pending['turn']!=s['turn']:raise ValueError('No current player action')
+    index=pending['player'];p=s['players'][index];check=d.get('check','No roll')
+    if check not in ('No roll','Unmodified','Combat attack','Defend',*ATTRIBUTES,*SKILLS):raise ValueError('Choose a valid check')
+    combat=s.get('combat')
+    if check in ('Combat attack','Defend') and not combat:raise ValueError('Start combat first')
+    dc=training_int(d.get('dc',12),1,40)
+    text=clean(d.get('text',''),1500)
+    if not text:raise ValueError('Enter the Dungeon Master response')
+    if pending.get('roll'):
+        rolled=pending['roll']
+        if check!=rolled['check'] or dc!=rolled['dc']:raise ValueError('Resolve using the recorded roll and target')
+        die,bonus,total,success=rolled['die'],rolled['bonus'],rolled['total'],rolled['success']
+    else:
+        if check!='No roll':raise ValueError('Request the dice roll before writing the outcome')
+        die=None;bonus=0;total=None;success=True
+    effects=[]
+    if combat and check=='Combat attack' and success:
+        living=[e for e in combat['enemies'] if e['hp']>0]
+        target=next((e for e in living if e['id']==d.get('enemy')),living[0] if living else None)
+        if target:
+            weapon=catalog(s).get(p['equipment'].get('weapon'),{});damage=affinity_damage(target,weapon.get('damage',2)+max(0,modifier(p['attributes']['strength'])),'Physical',effects)*(2 if die==20 else 1)
+            target['hp']=max(0,target['hp']-damage);effects.append(p['name']+' deals '+str(damage)+' damage to '+target['name']+'.')
+            combat_summary(combat)
+            if combat['hp']==0:finish_encounter(s,combat,effects)
+    elif combat and check=='Defend' and success:combat['defending'].append(index)
+    if combat and s['combat']:combat_round(s,index,effects)
+    if die is not None:award_xp(p,10 if success else 5,effects)
+    s['log'].append({'speaker':'Dungeon Master','text':text})
+    for effect in effects:s['log'].append({'speaker':'System','text':effect})
+    if training_acceptance(pending['action']):
+        offered=[q for q in s['world']['quests'].values() if q.get('status')=='offered']
+        if len(offered)==1:offered[0]['status']='active';offered[0]['instructor_locked']=True
+    s['human_pending']=None;tick_world(s);s['turn']+=1;advance_turn(s,index);clear_live(s['id']);s['revision']+=1
+def human_roll(s,d):
+    pending=s.get('human_pending')
+    if not pending or pending.get('roll'):raise ValueError('No unresolved action or roll already recorded')
+    check=d.get('check');dc=training_int(d.get('dc',12),1,40)
+    p=s['players'][pending['player']]
+    if check=='Combat attack':
+        if not s['combat']:raise ValueError('Start combat first')
+        bonus=modifier(p['attributes']['strength'])+catalog(s).get(p['equipment'].get('weapon'),{}).get('bonus',0)
+    elif check=='Defend':
+        if not s['combat']:raise ValueError('Start combat first')
+        bonus=modifier(p['attributes']['dexterity'])
+    elif check in SKILLS:bonus=modifier(p['attributes'][SKILLS[check]])+(2+(p['level']-1)//4 if check in p['skills'] else 0)
+    elif check in ATTRIBUTES:bonus=modifier(p['attributes'][check])
+    elif check=='Unmodified':bonus=0
+    else:raise ValueError('Choose a dice check')
+    die=secrets.randbelow(20)+1;total=die+bonus;success=total>=dc
+    if s['combat'] and die in (1,20):success=die==20
+    pending['roll']={'check':check,'dc':dc,'die':die,'bonus':bonus,'total':total,'success':success}
+    s['log'].append({'speaker':'Dice','text':check+': D20 '+str(die)+' '+format(bonus,'+d')+' = '+str(total)+' (target '+str(dc)+') — '+('success' if success else 'complication')});s['revision']+=1
 def training_mode(s):
     return s.get('settings',{}).get('difficulty')=='AI Training'
 def training_lessons():
@@ -387,8 +499,8 @@ def training_int(n,low,high):
     return n
 def training_targets(s,data):
     target=data.get('target')
-    if target=='party':return sorted(int(i) for i in s['owners'])
-    if type(target) is int and str(target) in s['owners']:return [target]
+    if target=='party':return active_slots(s)
+    if type(target) is int and target in active_slots(s):return [target]
     raise ValueError('Choose a claimed party member or the party')
 def training_acceptance(action):
     return bool(re.search(r'\b(?:i accept|we accept|i agree|we agree|i take the (?:quest|mission)|let.s do (?:it|the mission)|i.ll take (?:it|the mission)|accept (?:the |this )?(?:quest|mission))\b',action,re.I))
@@ -753,7 +865,7 @@ def apply_discovery(s,p,plan,effects):
         effects.append(p['name']+' acquires '+name+' x'+str(count)+'.')
     sync_inventory(p)
 def eligible_players(s):
-    return [i for i,p in enumerate(s['players']) if str(i) in s.get('owners',{}) and p.get('hp',0)>0]
+    return [i for i in active_slots(s) if s['players'][i].get('hp',0)>0]
 def turn_info(s):
     if s.get('combat'):
         order=combat_initiative(s);remaining=[i for i in order if i not in s['combat']['acted']]
@@ -1047,6 +1159,7 @@ def dungeon_action(s,p,index,op,data):
     tick_world(s);s['turn']+=1;advance_turn(s,index);clear_live(s['id'])
     message=' '.join(effects);return message
 def normalize(s):
+    s.setdefault('ai_players',[]);s.setdefault('inactive_players',[]);s.setdefault('human_pending',None)
     s.setdefault('training_direction','');s.setdefault('dungeons',{});s.setdefault('active_dungeon',None)
     s.setdefault('oracle',[])
     s.setdefault('trade_offers',[])
@@ -1070,7 +1183,7 @@ def normalize(s):
     normalize_combat(s['combat'])
     for p in s['players']: inventory_defaults(p)
     for p in s['players']: character_defaults(p);crafting_defaults(p);faction_defaults(p);companion_defaults(p)
-    s.setdefault('settings',dm_settings({},s.get('mode','Classic')))
+    s.setdefault('settings',dm_settings({},s.get('mode','Classic')));s['settings'].setdefault('dm_control','AI')
     s.setdefault('phase','active')
     s.setdefault('owners',{})
     s.setdefault('chat',[])
@@ -1081,11 +1194,12 @@ def normalize(s):
     return s
 def public(s,pid):
     result=dict(s)
+    if s.get('lobby_host')!=pid or (s.get('ai_proposal') or {}).get('turn')!=s['turn']:result.pop('ai_proposal',None)
     result.pop('dungeons',None);result['dungeon']=dungeon_public(s);result['dungeon_themes']=list(DUNGEON_THEMES);result['dungeon_journal']=[{k:d[k] for k in ('id','theme','origin','status')} for d in s['dungeons'].values()]
     result['trade_offers']=[{k:v for k,v in o.items() if not k.endswith('_owner')} for o in s['trade_offers'] if pid in (o['seller_owner'],o['buyer_owner'])]
     result['paths']=PATHS;result['talent_catalog']=TALENTS;result['specializations']=SPECIALIZATIONS
     result['test_mode']=test_mode(s);result['training_mode']=training_mode(s)
-    result['training_lessons']=training_lessons() if training_mode(s) and s.get('lobby_host')==pid else []
+    result['human_dm']=human_dm(s);result['training_lessons']=training_lessons() if (training_mode(s) or human_dm(s)) and s.get('lobby_host')==pid else []
     if s.get('lobby_host')!=pid:result.pop('training_direction',None)
     result['active_player']=turn_info(s) if s['phase']=='active' else None
     result['initiative_order']=combat_initiative(s) if s.get('combat') else []
@@ -1101,7 +1215,7 @@ def public(s,pid):
     result['auto_art_pending']=auto_candidates(s)[:12]
     result['art_activity']=art_state()
     result['mine']=[int(k) for k,v in s['owners'].items() if v==pid]
-    result['claimed']=sorted(int(k) for k in s['owners'])
+    result['claimed']=active_slots(s)
     result['is_host']=s.get('lobby_host')==pid
     result.pop('lobby_host',None)
     result.pop('owners',None)
@@ -1430,7 +1544,7 @@ def dm_settings(d,mode='Classic'):
         value=d.get(k,default)
         return value if isinstance(value,str) and value in choices else default
     chaos=d.get('chaos',3)
-    return {'tone':pick('tone',TONES,mode),'chaos':max(0,min(10,chaos)) if type(chaos) is int else 3,
+    return {'dm_control':pick('dm_control',('AI','Human'),'AI'),'tone':pick('tone',TONES,mode),'chaos':max(0,min(10,chaos)) if type(chaos) is int else 3,
             'difficulty':pick('difficulty',DIFFICULTY,'Normal'),
             'freedom':pick('freedom',('Traditional','Flexible','Unlimited'),'Unlimited'),
             'length':pick('length',('Short','Medium','Detailed'),'Medium'),
@@ -1533,7 +1647,7 @@ class Handler(BaseHTTPRequestHandler):
         return True
     def do_GET(self):
         if self.path=='/api/health':
-            if self.allowed(): self.reply(200,{'model':MODEL,'version':'0.24.3','mode':'private-multiplayer'})
+            if self.allowed(): self.reply(200,{'model':MODEL,'version':'0.24.4','mode':'private-multiplayer'})
             return
         if self.path.startswith('/api/live/'):
             if not self.allowed(): return
@@ -1671,7 +1785,7 @@ class Handler(BaseHTTPRequestHandler):
                     elif self.path=='/api/lobby/start':
                         if s.get('lobby_host')!=self.pid:
                             self.reply(403,{'error':'Only the lobby creator can start'}); return
-                        if len(s['ready'])!=len(s['players']) or len(s['owners'])!=len(s['players']):
+                        if not active_slots(s) or any(i not in s['ready'] and i not in ai_slots(s) for i in active_slots(s)) or any(i not in active_slots(s) for i in range(len(s['players'])) if i not in s['inactive_players']):
                             self.reply(409,{'error':'All slots must be claimed and ready'}); return
                         s['phase']='active'
                         campaign_opening(s)
@@ -1679,6 +1793,7 @@ class Handler(BaseHTTPRequestHandler):
                         index=d.get('player')
                         if type(index) is not int or not 0<=index<len(s['players']): raise ValueError('Invalid character slot')
                         key=str(index)
+                        if index in ai_slots(s) or index in s['inactive_players']:raise ValueError('Slot is not available for human control')
                         if self.path=='/api/lobby/slot':
                             if d.get('release'):
                                 if s['owners'].get(key)!=self.pid:
@@ -1717,11 +1832,47 @@ class Handler(BaseHTTPRequestHandler):
                     w['party_notes'].append(note); w['party_notes']=w['party_notes'][-50:]
                     s['revision']+=1; save(s); self.reply(200,public(s,self.pid)); return
                 finally: LOCK.release()
+            if self.path in ('/api/party','/api/human-dm','/api/ai-action'):
+                if not LOCK.acquire(blocking=False):self.reply(409,{'error':'Wait for the current action'});return
+                try:
+                    s=load(d['id'])
+                    if s.get('lobby_host')!=self.pid:self.reply(403,{'error':'Campaign host only'});return
+                    if d.get('revision')!=s['revision']:self.reply(409,{'error':'Refresh campaign first'});return
+                    if self.path=='/api/party':party_manage(s,d)
+                    elif self.path=='/api/ai-action':
+                        if s['phase']!='active' or s.get('human_pending') or live_snapshot(s['id']).get('phase')=='awaiting_roll':raise ValueError('Finish the current action')
+                        index=turn_info(s)
+                        if index not in ai_slots(s):raise ValueError('It is not an AI character turn')
+                        action=ai_adventurer_action(s,index)
+                        if human_dm(s):human_submit(s,index,action)
+                        else:
+                            # In AI-DM campaigns the host reviews the proposed action and resolves it through the normal turn endpoint.
+                            s['ai_proposal']={'player':index,'turn':s['turn'],'action':action};s['revision']+=1
+                    else:
+                        if s['phase']!='active' or not human_dm(s):raise ValueError('Human DM mode required')
+                        op=d.get('op')
+                        if op=='scene':
+                            if s.get('human_pending'):raise ValueError('Resolve the submitted action first')
+                            text=clean(d.get('text',''),1500)
+                            if not text:raise ValueError('Enter scene narration')
+                            s['log'].append({'speaker':'Dungeon Master','text':text});s['revision']+=1
+                        elif op=='roll':human_roll(s,d)
+                        elif op=='resolve':human_resolve(s,d)
+                        elif op=='location':
+                            if s.get('combat') or dungeon_current(s):raise ValueError('Finish combat or dungeon first')
+                            name=clean(d.get('text',''),80)
+                            if not name:raise ValueError('Enter location')
+                            effects=[];visit_location(s,name,effects)
+                            for e in effects:s['log'].append({'speaker':'System','text':e})
+                            s['revision']+=1
+                        else:raise ValueError('Unknown human DM action')
+                    save(s);self.reply(200,public(s,self.pid));return
+                finally:LOCK.release()
             if self.path=='/api/training':
                 if not LOCK.acquire(blocking=False):self.reply(409,{'error':'DM busy; retry when idle'});return
                 try:
                     s=load(d['id'])
-                    if s['phase']!='active' or not training_mode(s) or s.get('lobby_host')!=self.pid:self.reply(403,{'error':'Only the AI Training campaign host may use instructor controls'});return
+                    if s['phase']!='active' or not (training_mode(s) or human_dm(s)) or s.get('lobby_host')!=self.pid:self.reply(403,{'error':'Only the AI Training campaign host may use instructor controls'});return
                     if d.get('revision')!=s['revision']:self.reply(409,{'error':'Campaign changed; refresh and retry'});return
                     if live_snapshot(s['id']).get('phase')=='awaiting_roll' and d.get('op') not in ('cancel_roll','guide','lesson','delete_lesson'):raise ValueError('Cancel or finish the pending roll first')
                     instructor_action(s,d);save(s);self.reply(200,public(s,self.pid));return
@@ -1924,6 +2075,8 @@ class Handler(BaseHTTPRequestHandler):
                         index=d.get('player')
                         if type(index) is not int or not 0<=index<len(s['players']): raise ValueError('Invalid character')
                         key=str(index)
+                        if index in ai_slots(s) or index in s['inactive_players']:raise ValueError('Slot is not available for human control')
+                        if s.get('human_pending') or s.get('combat') or live_snapshot(s['id']).get('phase')=='awaiting_roll':raise ValueError('Finish combat and pending actions first')
                         if s['owners'].get(key) not in (None,self.pid):
                             self.reply(409,{'error':'Character already claimed'}); return
                         if d.get('release'):
@@ -1946,8 +2099,8 @@ class Handler(BaseHTTPRequestHandler):
                     s=load(d['id'])
                     if s['phase']!='active' or s.get('lobby_host')!=self.pid:
                         self.reply(403,{'error':'Only the campaign creator may manage this adventure'}); return
-                    if live_snapshot(s['id']).get('phase')=='awaiting_roll':
-                        self.reply(409,{'error':'Finish or pass the requested roll first'}); return
+                    if s.get('human_pending') or s.get('combat') or live_snapshot(s['id']).get('phase')=='awaiting_roll':
+                        self.reply(409,{'error':'Finish combat and pending actions first'}); return
                     if self.path=='/api/campaign/settings':
                         s['settings']=dm_settings(d.get('settings',{}),s['mode']); s['mode']=s['settings']['tone']
                     else:
@@ -2010,6 +2163,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.reply(409,{'error':'Another action is resolving'}); return
                 try:
                     s=load(d['id']); index=turn_info(s)
+                    if s.get('human_pending'):raise ValueError('Human DM must resolve the pending action first')
                     if s['phase']!='active' or index is None or d.get('turn')!=s['turn'] or s['owners'].get(str(index))!=self.pid:
                         self.reply(409,{'error':'Only the current player may pass their turn'}); return
                     s['log'].append({'speaker':'System','text':s['players'][index]['name']+' passes their turn.'})
@@ -2028,7 +2182,7 @@ class Handler(BaseHTTPRequestHandler):
                 if d.get('turn')!=s['turn']: self.reply(409,{'error':'Campaign advanced; refresh before submitting'}); return
                 index=d.get('player')
                 if type(index) is not int or not 0<=index<len(s['players']): raise ValueError('Invalid player')
-                if s['owners'].get(str(index))!=self.pid:
+                if s['owners'].get(str(index))!=self.pid and not (index in ai_slots(s) and s.get('lobby_host')==self.pid):
                     self.reply(403,{'error':'Claim this character before acting'}); return
                 if index!=turn_info(s):
                     self.reply(409,{'error':'It is not your character’s turn'}); return
@@ -2036,6 +2190,9 @@ class Handler(BaseHTTPRequestHandler):
                 if not action: raise ValueError('Enter an action')
                 p=s['players'][index]
                 if p['hp']<=0: raise ValueError('Character is down; use a potion or recover at camp')
+                if human_dm(s):
+                    if self.path!='/api/turn':raise ValueError('Human DM requests and resolves dice from the DM screen')
+                    human_submit(s,index,action);save(s);self.reply(200,{'type':'done','state':public(s,self.pid)});return
                 settings=s['settings']
                 dc=DIFFICULTY[settings['difficulty']]
                 pending=live_snapshot(s['id'])
@@ -2313,7 +2470,7 @@ if __name__=='__main__':
         recover_campaign(); sys.exit(0)
     if '--delete-campaign' in sys.argv:
         archive_campaign(); sys.exit(0)
-    print('Loreless Realms v0.24.3 — Local Art Engine')
+    print('Loreless Realms v0.24.4 — Local Art Engine')
     print('Open http://127.0.0.1:8765')
     print('Host access code: '+TOKEN)
     print('Keep this window open. Do not expose port 8765 or Ollama to the public internet.')
