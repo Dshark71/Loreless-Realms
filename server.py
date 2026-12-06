@@ -431,6 +431,7 @@ def finish_encounter(s,combat,effects):
         sync_inventory(member)
         contract=member.get('contract')
         if contract and contract['kind']=='bounty':contract['progress']=min(contract['quantity'],contract['progress']+1)
+    dungeon_finish_combat(s,combat,effects)
     effects.append('Encounter won: party rewards distributed.');s['combat']=None
 def combat_round(s,index,effects):
     c=s['combat']
@@ -530,6 +531,9 @@ def decide_check(s,p,action,requested):
     if p['energy']<p['max_energy']: allowed.append('Rest')
     if s['combat']: allowed.extend(['Combat attack','Defend','Flee'])
     weapon=catalog(s).get(p['equipment'].get('weapon'),{})
+    if dungeon_current(s) and not s['combat']:
+        if requested=='Combat attack':raise ValueError('Use the dungeon controls to start an encounter')
+        return 'No roll','Use dungeon controls for mechanical exploration; freeform narration cannot resolve rooms.',{}
     if requested in ('Mastery ability','Secondary ability'):
         spec=mastery(p) if requested=='Mastery ability' else PATHS.get(p['secondary_path'],{})
         if not s['combat'] or not spec or p['energy']<(4 if requested=='Mastery ability' else 3):raise ValueError('Unlock ability and have enough energy')
@@ -768,7 +772,7 @@ def local_merchant(s):
     w=world_defaults(s);return w['merchants'].get(memory_id(w.get('location','')))
 def apply_world_plan(s,plan,effects):
     w=world_defaults(s)
-    loc=plan.get('destination')
+    loc=None if dungeon_current(s) else plan.get('destination')
     if isinstance(loc,str) and loc.strip():visit_location(s,clean(loc,80),effects)
     name=plan.get('npc')
     delta=plan.get('reputation')
@@ -785,7 +789,119 @@ def apply_world_plan(s,plan,effects):
         stock={item:3 if spec['kind']=='consumable' else 1 for item,spec in CATALOG.items()}
         w['merchants'][key]={'name':name,'stock':stock}
         effects.append('Merchant discovered: '+name+'.')
+DUNGEON_THEMES={
+ 'Ancient crypt':{'names':['Forgotten entrance','Hall of echoes','Sealed reliquary','Bone gallery','Hidden ossuary','Royal tomb','Treasure chamber'],'enemy':'Skeleton sentinel','boss':'Undead crypt guardian'},
+ 'Clockwork vault':{'names':['Outer gate','Gear corridor','Control chamber','Assembly hall','Hidden workshop','Core chamber','Secure vault'],'enemy':'Clockwork sentinel','boss':'Clockwork titan'},
+ 'Elemental temple':{'names':['Temple steps','Rune corridor','Sacred seal','Ember sanctum','Hidden shrine','Elemental altar','Offering chamber'],'enemy':'Fire elemental','boss':'Frost temple guardian'},
+ 'Bandit stronghold':{'names':['Broken gate','Watch corridor','Locked storehouse','Barracks','Hidden cache','Command chamber','Treasury'],'enemy':'Rogue marauder','boss':'Bandit warlord'}
+}
+DUNGEON_PUZZLES=[
+ {'clue':'I consume timber, yet water ends me. Which symbol opens the seal?','options':['Fire','Water','Stone'],'answer':'Fire'},
+ {'clue':'I follow light but vanish in complete darkness. Choose the matching symbol.','options':['Shadow','Wind','Stone'],'answer':'Shadow'},
+ {'clue':'The inscription says: dawn, noon, dusk. Which symbol comes last?','options':['Dawn','Noon','Dusk'],'answer':'Dusk'}
+]
+def dungeon_current(s):
+    return s.get('dungeons',{}).get(s.get('active_dungeon'))
+def dungeon_public(s):
+    d=dungeon_current(s)
+    if not d:return None
+    visible={k:{x:v for x,v in room.items() if x not in ('answer','enemy','boss')} for k,room in d['rooms'].items() if room['revealed']}
+    return {k:v for k,v in d.items() if k not in ('rooms','edges')}|{'rooms':visible,'edges':[e for e in d['edges'] if all(str(i) in visible for i in e)]}
+def dungeon_log(s,message):
+    s['log'].append({'speaker':'System','text':message})
+def dungeon_generate(s,theme):
+    if theme not in DUNGEON_THEMES:raise ValueError('Choose a dungeon theme')
+    spec=DUNGEON_THEMES[theme]
+    # Main route, optional side room, and a secret chamber; stable layout once saved.
+    puzzle=secrets.choice(DUNGEON_PUZZLES)
+    side=secrets.choice(['trap','treasure'])
+    types=['entry','trap','puzzle','combat','secret','boss','treasure',side]
+    names=spec['names']+['Side passage']
+    positions=[(0,1),(1,1),(2,1),(3,1),(2,0),(4,1),(5,1),(3,2)]
+    edges=[[0,1],[1,2],[2,3],[3,5],[5,6],[2,4],[3,7]]
+    rooms={}
+    for i,kind in enumerate(types):
+        rooms[str(i)]={'name':names[i],'kind':kind,'x':positions[i][0],'y':positions[i][1],'revealed':i in (0,1),'visited':i==0,'cleared':i==0,'trap_damage':4+secrets.randbelow(3) if kind=='trap' else 0,'attempts':0}
+    rooms['2'].update(clue=puzzle['clue'],options=puzzle['options'],answer=puzzle['answer'])
+    rooms['3']['enemy']=spec['enemy'];rooms['5']['enemy']=spec['boss'];rooms['5']['boss']=True
+    return {'id':secrets.token_hex(8),'theme':theme,'origin':s['world']['location'],'current':'0','rooms':rooms,'edges':edges,'status':'active','secret_found':False,'rewarded':False}
+def dungeon_reveal(d):
+    here=int(d['current'])
+    for a,b in d['edges']:
+        other=b if a==here else a if b==here else None
+        if other is not None and (other!=4 or d['secret_found']):d['rooms'][str(other)]['revealed']=True
+def dungeon_finish_combat(s,c,effects):
+    d=dungeon_current(s);tag=c.get('dungeon_room')
+    if d and tag and tag==d['current'] and c.get('dungeon_id')==d['id']:
+        d['rooms'][tag]['cleared']=True;effects.append(d['rooms'][tag]['name']+' is secured.')
+def dungeon_action(s,p,index,op,data):
+    if s.get('combat'):raise ValueError('Resolve combat before exploring')
+    if p['hp']<=0 or index!=turn_info(s):raise ValueError('Only the conscious active player may explore')
+    d=dungeon_current(s);effects=[]
+    if op=='dungeon_start':
+        if d:raise ValueError('Leave the current dungeon first')
+        if not s['world'].get('location'):raise ValueError('Discover a location first')
+        if len(s['dungeons'])>=30:raise ValueError('Dungeon journal is full')
+        d=dungeon_generate(s,data.get('item'));s['dungeons'][d['id']]=d;s['active_dungeon']=d['id']
+        effects.append('The party enters '+d['theme']+' near '+d['origin']+'.')
+    elif op=='dungeon_resume':
+        if d:raise ValueError('Leave the current dungeon first')
+        d=s['dungeons'].get(data.get('item'))
+        if not d or d['status']=='completed' or d['origin']!=s['world']['location']:raise ValueError('Return to the dungeon entrance')
+        s['active_dungeon']=d['id'];d['status']='active';effects.append('The party resumes '+d['theme']+'.')
+    else:
+        if not d:raise ValueError('No active dungeon')
+        room=d['rooms'][d['current']]
+        if op=='dungeon_leave':
+            if d['current']!='0' and d['status']!='completed':raise ValueError('Return to the entrance first')
+            if d['status']!='completed':d['status']='paused'
+            s['active_dungeon']=None;effects.append('The party leaves '+d['theme']+'.')
+        elif op=='dungeon_move':
+            dest=data.get('item')
+            if not isinstance(dest,str) or dest not in d['rooms'] or not d['rooms'][dest]['revealed']:raise ValueError('Choose a discovered neighboring room')
+            if not room['cleared'] and not d['rooms'][dest]['visited']:raise ValueError('Resolve the current room before moving deeper')
+            if sorted([int(d['current']),int(dest)]) not in [sorted(e) for e in d['edges']]:raise ValueError('Rooms are not connected')
+            if dest=='6' and not d['rooms']['5']['cleared']:raise ValueError('Defeat the guardian first')
+            d['current']=dest;room=d['rooms'][dest];room['visited']=True;dungeon_reveal(d)
+            effects.append('The party enters '+room['name']+'.')
+            if room['kind'] in ('combat','boss') and not room['cleared']:
+                c=new_encounter(s,[room['enemy']],room.get('boss',False));c['dungeon_id']=d['id'];c['dungeon_room']=dest;s['combat']=c;effects.append('Encounter begins: '+c['name']+'.')
+        elif op=='dungeon_retry':
+            if room['kind'] not in ('combat','boss') or room['cleared']:raise ValueError('No unresolved enemy encounter')
+            c=new_encounter(s,[room['enemy']],room.get('boss',False));c['dungeon_id']=d['id'];c['dungeon_room']=d['current'];s['combat']=c;effects.append('The party challenges '+c['name']+' again.')
+        elif op=='dungeon_search':
+            if d['current']!='2' or not room['cleared'] or d['secret_found']:raise ValueError('Search the solved seal chamber')
+            roll=secrets.randbelow(20)+1;total=roll+modifier(p['attributes']['wisdom']);room['attempts']+=1
+            if total>=12 or room['attempts']>=3:d['secret_found']=True;dungeon_reveal(d);effects.append('A secret passage is revealed!')
+            else:effects.append('Search check '+str(total)+' / 12: no passage found.')
+        elif op=='dungeon_disarm':
+            if room['kind']!='trap' or room['cleared']:raise ValueError('No active trap')
+            roll=secrets.randbelow(20)+1;total=roll+modifier(p['attributes']['dexterity']);room['cleared']=True
+            if total>=12:effects.append('Trap disarmed. D20 '+str(roll)+', total '+str(total)+'.')
+            else:p['hp']=max(0,p['hp']-room['trap_damage']);effects.append('Trap triggers! '+p['name']+' loses '+str(room['trap_damage'])+' HP.')
+        elif op=='dungeon_puzzle':
+            if room['kind']!='puzzle' or room['cleared']:raise ValueError('No active puzzle')
+            answer=data.get('item')
+            if answer not in room['options']:raise ValueError('Choose an available symbol')
+            room['attempts']+=1
+            if answer==room['answer']:room['cleared']=True;effects.append('The seal opens.')
+            else:p['energy']=max(0,p['energy']-1);effects.append('The seal rejects the symbol. '+p['name']+' loses up to 1 energy.')
+        elif op=='dungeon_loot':
+            if room['kind'] not in ('treasure','secret') or room['cleared']:raise ValueError('No unclaimed treasure')
+            room['cleared']=True
+            if d['current']=='6':
+                if not d['rooms']['5']['cleared'] or d['rewarded']:raise ValueError('Guardian must be defeated and treasure unclaimed')
+                d['rewarded']=True;d['status']='completed'
+                for i in eligible_players(s):
+                    member=s['players'][i];member['gold']+=35;award_xp(member,40,effects);loot=generate_loot(s,d['theme']);member['items'][loot]=member['items'].get(loot,0)+1;sync_inventory(member)
+                effects.append('Dungeon completed! Each conscious claimed character receives 35 GP, 40 XP and an item.')
+            else:
+                p['gold']+=15;gem=secrets.choice([k for k,v in MATERIALS.items() if v.get('element')]);p['items'][gem]=p['items'].get(gem,0)+1;effects.append(p['name']+' discovers 15 GP and '+gem+'.')
+        else:raise ValueError('Unknown dungeon action')
+    tick_world(s);s['turn']+=1;advance_turn(s,index);clear_live(s['id'])
+    message=' '.join(effects);return message
 def normalize(s):
+    s.setdefault('dungeons',{});s.setdefault('active_dungeon',None)
     s.setdefault('oracle',[])
     s.setdefault('trade_offers',[])
     s.setdefault('dropped_items',{})
@@ -819,6 +935,7 @@ def normalize(s):
     return s
 def public(s,pid):
     result=dict(s)
+    result.pop('dungeons',None);result['dungeon']=dungeon_public(s);result['dungeon_themes']=list(DUNGEON_THEMES);result['dungeon_journal']=[{k:d[k] for k in ('id','theme','origin','status')} for d in s['dungeons'].values()]
     result['trade_offers']=[{k:v for k,v in o.items() if not k.endswith('_owner')} for o in s['trade_offers'] if pid in (o['seller_owner'],o['buyer_owner'])]
     result['paths']=PATHS;result['talent_catalog']=TALENTS;result['specializations']=SPECIALIZATIONS
     result['test_mode']=test_mode(s)
@@ -1114,7 +1231,9 @@ def memory_context(s):
     def latest(records,n):
         return sorted(records.values(),key=lambda x:x.get('turn',0),reverse=True)[:n]
     world_defaults(s)
-    return {'day':w['day'],'hour':w['hour'],'location':w['location'],'local_merchant':local_merchant(s),'locations':latest(w['locations'],5),'npcs':latest(w['npcs'],6),
+    d=dungeon_current(s);room=d['rooms'][d['current']] if d else None
+    dungeon={'theme':d['theme'],'room':room['name'],'resolved':room['cleared'],'objective':'Use dungeon controls to resolve rooms and move. Never narrate puzzle answers, rewards or room transitions as completed without mechanical confirmation.'} if d else None
+    return {'dungeon':dungeon,'day':w['day'],'hour':w['hour'],'location':w['location'],'local_merchant':local_merchant(s),'locations':latest(w['locations'],5),'npcs':latest(w['npcs'],6),
             'quests':sorted(w['quests'].values(),key=lambda x:(x['status']!='active',-x['turn']))[:6],
             'facts':w['facts'][-5:],'events':w['events'][-4:],'party_notes':w.get('party_notes',[])[-5:]}
 def memory_id(name): return ' '.join(name.casefold().split())
@@ -1139,7 +1258,7 @@ def merge_memory(s,proposal,turn):
                 rec['status']=status if isinstance(status,str) and status in ('active','completed','failed') else old.get('status','active')
                 if old.get('status') in ('completed','failed'): rec['status']=old['status']
             w[key][rid]=rec
-    loc=proposal.get('location')
+    loc=None if dungeon_current(s) else proposal.get('location')
     if isinstance(loc,str) and loc.strip():
         loc=clean(loc,80); rid=memory_id(loc)
         if rid in w['locations'] or len(w['locations'])<80:
@@ -1188,7 +1307,7 @@ class Handler(BaseHTTPRequestHandler):
         return True
     def do_GET(self):
         if self.path=='/api/health':
-            if self.allowed(): self.reply(200,{'model':MODEL,'version':'0.23.0','mode':'private-multiplayer'})
+            if self.allowed(): self.reply(200,{'model':MODEL,'version':'0.24.0','mode':'private-multiplayer'})
             return
         if self.path.startswith('/api/live/'):
             if not self.allowed(): return
@@ -1386,7 +1505,9 @@ class Handler(BaseHTTPRequestHandler):
                     p=s['players'][index]; op=d.get('op'); item=d.get('item','')
                     c=s['combat']; spec=catalog(s).get(item) if isinstance(item,str) else None
                     if live_snapshot(s['id']).get('phase')=='awaiting_roll':raise ValueError('Finish or pass the pending dice roll before changing inventory or character state')
-                    if op in ('recruit_companion','activate_companion','rename_companion','companion_stance','companion_gear','bond_companion','release_companion'):
+                    if isinstance(op,str) and op.startswith('dungeon_'):
+                        message=dungeon_action(s,p,index,op,d)
+                    elif op in ('recruit_companion','activate_companion','rename_companion','companion_stance','companion_gear','bond_companion','release_companion'):
                         if p['hp']<=0:raise ValueError('Recover first')
                         message=companion_action(s,p,op,d)
                     elif op in ('join_faction','leave_faction','accept_contract','abandon_contract','complete_contract'):
@@ -1447,6 +1568,7 @@ class Handler(BaseHTTPRequestHandler):
                                 book[slot]={'name':name,'effect':effect}
                             p['custom_spell']=name;p['custom_effect']=effect;message=p['name']+' learns '+name+'.'
                     elif op=='travel':
+                        if dungeon_current(s):raise ValueError('Leave the dungeon before traveling')
                         if c or live_snapshot(s['id']).get('phase')=='awaiting_roll':raise ValueError('Finish combat or pending roll first')
                         if index!=turn_info(s):raise ValueError('Only the active player may travel')
                         w=world_defaults(s);key=d.get('destination');old=memory_id(w['location'])
@@ -1503,6 +1625,7 @@ class Handler(BaseHTTPRequestHandler):
                                 if not pile[item]:del pile[item]
                                 message=p['name']+' picks up '+str(qty)+' x '+item+'.'
                     elif op=='encounter':
+                        if dungeon_current(s):raise ValueError('Use dungeon encounters while exploring')
                         if c: raise ValueError('An encounter is already active')
                         if p['hp']<=0: raise ValueError('Recover health first')
                         n=d.get('encounter')
@@ -1513,6 +1636,7 @@ class Handler(BaseHTTPRequestHandler):
                         if not c: raise ValueError('No active encounter')
                         raise ValueError('Use the Flee check in the story panel to attempt a retreat.')
                     elif op=='recover':
+                        if dungeon_current(s) and dungeon_current(s)['current']!='0' and eligible_players(s):raise ValueError('Return to the dungeon entrance to rest')
                         if c: raise ValueError('End combat before resting at camp')
                         if p['hp']==p['max_hp'] and p['energy']==p['max_energy'] and all(x['hp']==x['max_hp'] and x['energy']==x['max_energy'] for x in p['companions']): raise ValueError('Already fully recovered')
                         for pet in p['companions']:pet['hp']=pet['max_hp'];pet['energy']=pet['max_energy']
@@ -1702,7 +1826,7 @@ class Handler(BaseHTTPRequestHandler):
                 die=None if check=='No roll' else secrets.randbelow(20)+1
                 bonus=0; energy_cost=0
                 effects=[]
-                if not s['combat'] and plan.get('encounter'):
+                if not s['combat'] and plan.get('encounter') and not dungeon_current(s):
                     s['combat']=dict(plan['encounter']); effects.append('Combat begins: '+s['combat']['name']+'.')
                 combat=normalize_combat(s['combat'])
                 if check in ('Mastery ability','Secondary ability'):
@@ -1835,7 +1959,7 @@ class Handler(BaseHTTPRequestHandler):
                     if s['combat'] and combat['hp']==0:
                         finish_encounter(s,combat,effects)
                     elif s['combat']:combat_round(s,index,effects)
-                if not combat and outcome in ('success','routine'):
+                if not combat and not dungeon_current(s) and outcome in ('success','routine'):
                     apply_discovery(s,p,plan,effects)
                     apply_world_plan(s,plan,effects)
                 tick_world(s)
@@ -1949,7 +2073,7 @@ if __name__=='__main__':
         recover_campaign(); sys.exit(0)
     if '--delete-campaign' in sys.argv:
         archive_campaign(); sys.exit(0)
-    print('Loreless Realms v0.23.0 — Local Art Engine')
+    print('Loreless Realms v0.24.0 — Local Art Engine')
     print('Open http://127.0.0.1:8765')
     print('Host access code: '+TOKEN)
     print('Keep this window open. Do not expose port 8765 or Ollama to the public internet.')
