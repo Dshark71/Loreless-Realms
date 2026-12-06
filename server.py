@@ -87,6 +87,109 @@ SPECIALIZATIONS={"Berserker":{"path":"Warrior","ability":"Raging cleave","effect
 TALENTS.update({'Fleet footed':{'level':2,'requires':None,'description':'+2 initiative'},'Vitality':{'level':3,'requires':'Resilience','description':'+6 maximum HP'},'Precision':{'level':3,'requires':'Might','description':'+1 basic attack check'},'Spellcraft':{'level':4,'requires':'Focus','description':'+2 offensive spell damage'},'Iron will':{'level':5,'requires':'Greater resilience','description':'+1 enemy attack DC against you'},'Second wind':{'level':5,'requires':'Greater focus','description':'Restore 2 energy after victory'},'Master of arms':{'level':6,'requires':'Precision','description':'+2 basic attack damage'}})
 def mastery(p):
     return SPECIALIZATIONS.get(p.get('specialization',''),{})
+COMPANIONS={
+ 'Mercenary':{'hp':18,'energy':6,'attack':4,'cost':25,'level':1,'ability':'Shield intercept','role':'guard','region':''},
+ 'Wolf':{'hp':14,'energy':6,'attack':4,'cost':0,'level':2,'ability':'Savage bite','role':'attack','region':'Woodlands','material':'Hide'},
+ 'Raven familiar':{'hp':10,'energy':8,'attack':2,'cost':0,'level':2,'ability':'Expose prey','role':'expose','region':'','material':'Arcane dust'},
+ 'Fire elemental':{'hp':14,'energy':8,'attack':4,'cost':0,'level':3,'ability':'Flame burst','role':'fire','region':'Arcane ruins','material':'Fire gem'},
+ 'Healing sprite':{'hp':10,'energy':8,'attack':2,'cost':0,'level':3,'ability':'Healing pulse','role':'heal','region':'Woodlands','material':'Mana bloom'},
+ 'Warhorse':{'hp':20,'energy':6,'attack':3,'cost':40,'level':2,'ability':'Trampling charge','role':'mount','region':'Trade settlement'},
+ 'Bonded companion':{'hp':14,'energy':6,'attack':3,'cost':0,'level':1,'ability':'Protective strike','role':'attack','region':''}
+}
+def new_companion(kind,name):
+    spec=COMPANIONS[kind]
+    return {'kind':kind,'name':name,'hp':spec['hp'],'max_hp':spec['hp'],'energy':spec['energy'],'max_energy':spec['energy'],'xp':0,'level':1,'loyalty':50,'gear':None,'stance':'Assist','portrait':''}
+def companion_defaults(p):
+    p.setdefault('companions',[]);p.setdefault('active_companion',None)
+    if p.get('companion') and not p['companions']:
+        p['companions'].append(new_companion('Bonded companion',p['companion']));p['active_companion']=0
+def active_companion(p):
+    i=p.get('active_companion');rows=p.get('companions',[])
+    return rows[i] if type(i) is int and 0<=i<len(rows) else None
+def companion_action(s,p,op,d):
+    if s.get('combat'):raise ValueError('Manage companions outside combat')
+    if op=='recruit_companion':
+        kind=d.get('item');spec=COMPANIONS.get(kind)
+        if not spec or kind=='Bonded companion':raise ValueError('Choose a recruitable companion')
+        if len(p['companions'])>=3 or p['level']<spec['level']:raise ValueError('Roster full or level too low')
+        if any(x['kind']==kind for x in p['companions']):raise ValueError('Already recruited this companion type')
+        region=local_civilization(s) or {}
+        if spec['region'] and region.get('region')!=spec['region']:raise ValueError('Find the appropriate region')
+        mats={spec['material']:1} if spec.get('material') else {}
+        pay_materials(p,mats,spec['cost'])
+        name=clean(d.get('name',''),60) or kind
+        p['companions'].append(new_companion(kind,name))
+        if p['active_companion'] is None:p['active_companion']=len(p['companions'])-1
+        return p['name']+' recruits '+name+'.'
+    i=d.get('companion_index')
+    if type(i) is not int or not 0<=i<len(p['companions']):raise ValueError('Choose an owned companion')
+    pet=p['companions'][i]
+    if op=='activate_companion':p['active_companion']=i
+    elif op=='rename_companion':
+        name=clean(d.get('name',''),60)
+        if not name:raise ValueError('Enter a name')
+        pet['name']=name
+    elif op=='companion_stance':
+        stance=d.get('item')
+        if stance not in ('Assist','Ability','Guard','Rest'):raise ValueError('Unknown stance')
+        pet['stance']=stance
+    elif op=='companion_gear':
+        item=d.get('item')
+        if item:
+            spec=catalog(s).get(item,{})
+            if spec.get('kind') not in ('weapon','armor') or not transferable(p,item,1):raise ValueError('Choose an unequipped equipment copy')
+            if pet['level']<spec.get('level_required',1):raise ValueError('Companion level too low')
+            p['items'][item]-=1
+        if pet['gear']:p['items'][pet['gear']]=p['items'].get(pet['gear'],0)+1
+        pet['gear']=item or None
+    elif op=='bond_companion':
+        day=s['world']['day']
+        if pet.get('bond_day')==day:raise ValueError('Already bonded today')
+        pay_materials(p,{'Healing herb':1},0);pet['loyalty']=min(100,pet['loyalty']+10);pet['bond_day']=day
+    elif op=='release_companion':
+        if pet['gear']:p['items'][pet['gear']]=p['items'].get(pet['gear'],0)+1
+        p['companions'].pop(i);active=p['active_companion']
+        p['active_companion']=None if active==i else active-1 if active is not None and active>i else active
+        if not p['companions']:p['companion']=''
+        return p['name']+' releases '+pet['name']+'.'
+    else:raise ValueError('Unknown companion action')
+    return p['name']+' manages '+pet['name']+'.'
+def companion_victory(p,effects):
+    pet=active_companion(p)
+    if not pet or pet['hp']<=0:return
+    old=pet['level'];pet['xp']+=20;pet['level']=1+pet['xp']//60;pet['loyalty']=min(100,pet['loyalty']+2)
+    if pet['level']>old:
+        gain=3*(pet['level']-old);pet['max_hp']+=gain;pet['hp']+=gain;pet['max_energy']+=pet['level']-old;pet['energy']=min(pet['max_energy'],pet['energy']+pet['level']-old)
+        effects.append(pet['name']+' reaches companion level '+str(pet['level'])+'!')
+def companion_round(s,c,effects):
+    for i in eligible_players(s):
+        p=s['players'][i];pet=active_companion(p)
+        if not pet or pet['hp']<=0:continue
+        living=[e for e in c['enemies'] if e['hp']>0]
+        if not living:return
+        spec=COMPANIONS[pet['kind']];gear=catalog(s).get(pet['gear'],{});stance=pet['stance']
+        if stance=='Rest':
+            pet['energy']=min(pet['max_energy'],pet['energy']+2);continue
+        if stance=='Guard':
+            c['companion_guard'].append(i);continue
+        role=spec['role'] if stance=='Ability' and pet['energy']>=2 else 'attack'
+        if stance=='Ability' and pet['energy']>=2:pet['energy']-=2
+        target=min(living,key=lambda e:e['hp'])
+        if role=='guard':c['companion_guard'].append(i);effects.append(pet['name']+' guards '+p['name']+'.');continue
+        if role=='heal':
+            ally=min((s['players'][j] for j in eligible_players(s)),key=lambda a:a['hp']/a['max_hp'])
+            before=ally['hp'];ally['hp']=min(ally['max_hp'],ally['hp']+4+pet['level']);effects.append(pet['name']+' restores '+str(ally['hp']-before)+' HP to '+ally['name']+'.');continue
+        if role=='expose':
+            if target['id'] not in c['exposed']:c['exposed'].append(target['id'])
+            c['companion_exposed'].append(target['id']);effects.append(pet['name']+' exposes '+target['name']+' for the next round.');continue
+        roll=secrets.randbelow(20)+1
+        if roll==1 or (roll!=20 and roll+min(4,pet['level']-1)+int(pet['loyalty']>=80)<DIFFICULTY[s['settings']['difficulty']]):
+            effects.append(pet['name']+' misses '+target['name']+'.');continue
+        damage=spec['attack']+pet['level']-1+min(3,gear.get('damage',0)//3)+int(pet['loyalty']>=80)
+        damage+=2 if role=='mount' else 0
+        damage=affinity_damage(target,damage,'Fire' if role=='fire' else 'Physical',effects)*(2 if roll==20 else 1)
+        if target['id'] in c['exposed']:damage+=3;c['exposed'].remove(target['id'])
+        target['hp']=max(0,target['hp']-damage);effects.append(pet['name']+' hits '+target['name']+' for '+str(damage)+' damage.')
 def character_defaults(p):
     p.setdefault('attributes',dict(DEFAULT_STATS))
     p.setdefault('skills',[])
@@ -294,7 +397,7 @@ def normalize_combat(c):
         for i,e in enumerate(c['enemies']):
             e.setdefault('statuses',{});e.setdefault('id',str(i)); e.setdefault('ability','Heavy strike'); e.setdefault('boss',False)
             tactic,weak,resist=enemy_profile(e['name']);e.setdefault('tactic',tactic);e.setdefault('weakness',weak);e.setdefault('resistance',resist)
-        c.setdefault('initiative',{});c.setdefault('taunts',[]);c.setdefault('exposed',[]);c.setdefault('prepared',{})
+        c.setdefault('initiative',{});c.setdefault('taunts',[]);c.setdefault('exposed',[]);c.setdefault('prepared',{});c.setdefault('companion_guard',[]);c.setdefault('companion_exposed',[])
         combat_summary(c)
     return c
 def new_encounter(s,names,boss=False):
@@ -316,7 +419,7 @@ def finish_encounter(s,combat,effects):
     share,remainder=divmod(combat['reward'],len(participants))
     for pos,i in enumerate(participants):
         member=s['players'][i];gold=share+(pos<remainder)
-        member['gold']+=gold;award_xp(member,20,effects)
+        member['gold']+=gold;award_xp(member,20,effects);companion_victory(member,effects)
         if 'Second wind' in member['talents']:member['energy']=min(member['max_energy'],member['energy']+2)
         loot=generate_loot(s,combat['name']);member['items'][loot]=member['items'].get(loot,0)+1;sync_inventory(member)
         effects.append(member['name']+' receives '+str(gold)+' GP and '+loot+'.')
@@ -336,6 +439,7 @@ def combat_round(s,index,effects):
     if index not in c['acted']: c['acted'].append(index)
     eligible=eligible_players(s)
     if any(i not in c['acted'] for i in eligible): return
+    companion_round(s,c,effects)
     for enemy in c['enemies']:
         eligible=eligible_players(s)
         if enemy['hp']<=0 or not eligible:continue
@@ -367,9 +471,15 @@ def combat_round(s,index,effects):
             damage=max(1,damage-(1 if p['path']=='Guardian' else 0)-(1 if 'Resilience' in p['talents'] else 0)-(1 if 'Greater resilience' in p['talents'] else 0))
             damage=max(1,damage-int(p['specialization'] in ('Vanguard','Sentinel')))
             if target in c['defending']:damage=max(1,damage//2)
+            pet=active_companion(p)
+            if pet and pet['hp']>0 and (target in c['companion_guard'] or special):
+                absorbed=min(pet['hp'],max(1,damage//2)) if target in c['companion_guard'] else min(pet['hp'],max(1,damage//3))
+                pet['hp']-=absorbed
+                if target in c['companion_guard']:damage=max(0,damage-absorbed)
+                effects.append(pet['name']+' suffers '+str(absorbed)+' damage.'+(' Companion down!' if pet['hp']==0 else ''))
             p['hp']=max(0,p['hp']-damage)
             effects.append(enemy['name']+(' sweeps ' if special else ' attacks ')+p['name']+' for '+str(damage)+' damage (D20 '+str(roll)+').')
-    c['acted']=[];c['defending']=[];c['taunts']=[];c['exposed']=[];c['battle_round']+=1;combat_summary(c)
+    c['acted']=[];c['defending']=[];c['taunts']=[];c['exposed']=list(dict.fromkeys(c['companion_exposed']));c['companion_exposed']=[];c['companion_guard']=[];c['battle_round']+=1;combat_summary(c)
     if c['hp']==0:finish_encounter(s,c,effects)
     elif not eligible_players(s):
         effects.append('Party defeated. Recover at camp before continuing.');s['combat']=None
@@ -697,7 +807,7 @@ def normalize(s):
     s.setdefault('combat',None)
     normalize_combat(s['combat'])
     for p in s['players']: inventory_defaults(p)
-    for p in s['players']: character_defaults(p);crafting_defaults(p);faction_defaults(p)
+    for p in s['players']: character_defaults(p);crafting_defaults(p);faction_defaults(p);companion_defaults(p)
     s.setdefault('settings',dm_settings({},s.get('mode','Classic')))
     s.setdefault('phase','active')
     s.setdefault('owners',{})
@@ -716,7 +826,7 @@ def public(s,pid):
     result['initiative_order']=combat_initiative(s) if s.get('combat') else []
     result['live_turn']=public_live(s['id'])
     result['catalog']=catalog(s);result['recipes']=RECIPES;result['materials']=MATERIALS;result['gather_types']=GATHER_TYPES
-    result['encounters']=ENCOUNTERS;result['factions']=FACTIONS;result['local_civilization']=local_civilization(s)
+    result['companion_catalog']=COMPANIONS;result['encounters']=ENCOUNTERS;result['factions']=FACTIONS;result['local_civilization']=local_civilization(s)
     result['contract_offers']={str(i):contract_offer(s,p) for i,p in enumerate(s['players']) if not p.get('contract') and p.get('contract_claim_day') is not None}
     merchant=local_merchant(s)
     result['local_merchant']=merchant
@@ -777,6 +887,9 @@ def unload_art_checkpoint():
         with urllib.request.urlopen(req,timeout=30) as response:response.read(65536)
     except Exception:print('Art checkpoint release unavailable; use the image engine low-VRAM settings or close it before continuing.')
 def art_subject(s,kind,key):
+    if kind=='companion':
+        i,j=map(int,key.split(':'));pet=s['players'][i]['companions'][j]
+        return 'Fantasy RPG companion portrait, '+pet['kind']+', '+pet['name']+', entire creature visible, detailed fantasy illustration'
     if kind=='character':
         i=int(key)
         if not 0<=i<len(s['players']): raise ValueError('Invalid character')
@@ -863,7 +976,9 @@ def generate_art(prompt,destination,wide=False,framing=None):
 
 def attach_art(s,kind,key,digest):
     changed=True
-    if kind=='character':s['players'][int(key)]['portrait']=digest
+    if kind=='companion':
+        i,j=map(int,key.split(':'));s['players'][i]['companions'][j]['portrait']=digest
+    elif kind=='character':s['players'][int(key)]['portrait']=digest
     elif kind=='scene':
         s['scene_art'][str(s['turn'])]={'key':digest,'location':s['world']['location']}
         while len(s['scene_art'])>80:del s['scene_art'][next(iter(s['scene_art']))]
@@ -1073,7 +1188,7 @@ class Handler(BaseHTTPRequestHandler):
         return True
     def do_GET(self):
         if self.path=='/api/health':
-            if self.allowed(): self.reply(200,{'model':MODEL,'version':'0.22.0','mode':'private-multiplayer'})
+            if self.allowed(): self.reply(200,{'model':MODEL,'version':'0.23.0','mode':'private-multiplayer'})
             return
         if self.path.startswith('/api/live/'):
             if not self.allowed(): return
@@ -1153,7 +1268,10 @@ class Handler(BaseHTTPRequestHandler):
                         self.reply(409,{'error':'Dungeon Master busy; try artwork later'}); return
                     try:
                         s=load(d['id']); kind=clean(d.get('kind',''),20); key=clean(d.get('key',''),150)
-                        if kind=='character':
+                        if kind=='companion':
+                            index,pet_index=map(int,key.split(':'))
+                            if s['owners'].get(str(index))!=self.pid or not 0<=pet_index<len(s['players'][index]['companions']):raise ValueError('Choose your own companion')
+                        elif kind=='character':
                             index=int(key)
                             if s['owners'].get(str(index))!=self.pid:raise ValueError('Generate artwork for your own character')
                             key=str(index)
@@ -1268,7 +1386,10 @@ class Handler(BaseHTTPRequestHandler):
                     p=s['players'][index]; op=d.get('op'); item=d.get('item','')
                     c=s['combat']; spec=catalog(s).get(item) if isinstance(item,str) else None
                     if live_snapshot(s['id']).get('phase')=='awaiting_roll':raise ValueError('Finish or pass the pending dice roll before changing inventory or character state')
-                    if op in ('join_faction','leave_faction','accept_contract','abandon_contract','complete_contract'):
+                    if op in ('recruit_companion','activate_companion','rename_companion','companion_stance','companion_gear','bond_companion','release_companion'):
+                        if p['hp']<=0:raise ValueError('Recover first')
+                        message=companion_action(s,p,op,d)
+                    elif op in ('join_faction','leave_faction','accept_contract','abandon_contract','complete_contract'):
                         if c or p['hp']<=0:raise ValueError('Civilization actions require a conscious character outside combat')
                         message=civilization_action(s,p,op,item)
                     elif op in ('gather','craft','upgrade','socket','enchant'):
@@ -1307,7 +1428,7 @@ class Handler(BaseHTTPRequestHandler):
                             message=p['name']+' unlocks '+item+'.'
                         elif op=='companion':
                             if 'Companion bond' not in p['talents']:raise ValueError('Unlock Companion bond first')
-                            p['companion']=clean(item,60);message=p['name']+' sets companion to '+(p['companion'] or 'none')+'.'
+                            p['companion']=clean(item,60);companion_defaults(p);message=p['name']+' sets companion to '+(p['companion'] or 'none')+'.'
                         else:
                             if p['level']<2 or not p['path']:raise ValueError('Reach level 2 and choose a path')
                             effect=d.get('effect')
@@ -1331,7 +1452,8 @@ class Handler(BaseHTTPRequestHandler):
                         w=world_defaults(s);key=d.get('destination');old=memory_id(w['location'])
                         if not isinstance(key,str) or key==old or key not in w['locations'] or not w['locations'][key].get('visited'):raise ValueError('Choose a previously visited location')
                         if sorted([old,key]) not in w['routes']:raise ValueError('No known direct route; travel via a connected location or describe exploration to the DM')
-                        effects=[];visit_location(s,w['locations'][key]['name'],effects);tick_world(s,3)
+                        effects=[];visit_location(s,w['locations'][key]['name'],effects);mounted=any((active_companion(s['players'][i]) or {}).get('kind')=='Warhorse' and (active_companion(s['players'][i]) or {}).get('hp',0)>0 for i in eligible_players(s));tick_world(s,2 if mounted else 3)
+                        if mounted:effects.append('Warhorse reduces travel time to two hours.')
                         if secrets.randbelow(100)<15:
                             s['combat']=new_encounter(s,['Roadside marauder']);effects.append('A hostile encounter begins on arrival!')
                         message=' '.join(effects);s['turn']+=1;advance_turn(s,index);clear_live(s['id'])
@@ -1392,7 +1514,8 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError('Use the Flee check in the story panel to attempt a retreat.')
                     elif op=='recover':
                         if c: raise ValueError('End combat before resting at camp')
-                        if p['hp']==p['max_hp'] and p['energy']==p['max_energy']: raise ValueError('Already fully recovered')
+                        if p['hp']==p['max_hp'] and p['energy']==p['max_energy'] and all(x['hp']==x['max_hp'] and x['energy']==x['max_energy'] for x in p['companions']): raise ValueError('Already fully recovered')
+                        for pet in p['companions']:pet['hp']=pet['max_hp'];pet['energy']=pet['max_energy']
                         p['hp']=p['max_hp']; p['energy']=p['max_energy']; message=p['name']+' rests at camp and recovers.'
                     elif op=='buy':
                         if c: raise ValueError('Shop is unavailable during combat')
@@ -1695,7 +1818,7 @@ class Handler(BaseHTTPRequestHandler):
                                 effect=PATHS[p['path']]['effect'] if check=='Path ability' else p['custom_effect'];damage=6+max(0,modifier(p['attributes'][PATHS[p['path']]['attribute']]))
                                 if effect in ('burning','poisoned','frozen'):target.setdefault('statuses',{})[effect]=1 if effect=='frozen' else 2
                                 effects.append(p['name']+' uses '+(PATHS[p['path']]['ability'] if check=='Path ability' else p['custom_spell'])+'.')
-                            damage+=int('Might' in p['talents'])+int('Greater might' in p['talents'])+int(p['path']=='Warrior' and check=='Combat attack')+int(bool(p['companion']))
+                            damage+=int('Might' in p['talents'])+int('Greater might' in p['talents'])+int(p['path']=='Warrior' and check=='Combat attack')+int(bool(p['companion']) and not p['companions'])
                             if check=='Item power':damage+=weapon['power_damage'];effects.append(p['name']+' activates '+weapon['power']+'.')
                             element='Physical' if check in ('Combat attack','Item power') else 'Arcane' if check=='Signature ability' else {'burning':'Fire','poisoned':'Poison','frozen':'Frost'}.get(effect,'Physical')
                             damage+=2*int(check=='Combat attack' and 'Master of arms' in p['talents'])+2*int(check=='Combat attack' and p['specialization']=='Berserker' and p['hp']*2<=p['max_hp'])+2*int(p['specialization']=='Assassin' and target['hp']*2<=target['max_hp'])
@@ -1826,7 +1949,7 @@ if __name__=='__main__':
         recover_campaign(); sys.exit(0)
     if '--delete-campaign' in sys.argv:
         archive_campaign(); sys.exit(0)
-    print('Loreless Realms v0.22.0 — Local Art Engine')
+    print('Loreless Realms v0.23.0 — Local Art Engine')
     print('Open http://127.0.0.1:8765')
     print('Host access code: '+TOKEN)
     print('Keep this window open. Do not expose port 8765 or Ollama to the public internet.')
