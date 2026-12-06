@@ -357,8 +357,128 @@ def inventory_defaults(p):
     sync_inventory(p)
 def sync_inventory(p):
     p['inventory']=[name+(' x'+str(n) if n>1 else '') for name,n in p['items'].items() if n>0]
+TRAINING_FILE=DATA/'dm-training-lessons.json'
+TRAINING_CATEGORIES=('Dialogue','Dice','Quest','Story','Inventory','Combat','Agency','Continuity','General')
+def training_mode(s):
+    return s.get('settings',{}).get('difficulty')=='AI Training'
+def training_lessons():
+    try:
+        rows=json.loads(TRAINING_FILE.read_text(encoding='utf-8'))
+        return [x for x in rows if isinstance(x,dict) and isinstance(x.get('lesson'),str)] if isinstance(rows,list) else []
+    except FileNotFoundError:return []
+def save_training_lessons(rows):
+    tmp=TRAINING_FILE.with_suffix('.tmp')
+    tmp.write_text(json.dumps(rows,ensure_ascii=False,indent=2),encoding='utf-8');tmp.replace(TRAINING_FILE)
+def training_guidance(action,phase):
+    # Retrieve a small number of generalized approved lessons, not past campaign transcripts.
+    words=set(re.findall(r'\w+',action.lower()))
+    rows=training_lessons()
+    ranked=[]
+    for i,row in enumerate(rows):
+        if not row.get('enabled',True):continue
+        cat=row.get('category','General')
+        if phase=='adjudication' and cat not in ('Dice','Combat','General','Agency','Inventory'):continue
+        tags=set(re.findall(r'\w+',row.get('tags','').lower()))
+        score=3*len(words&tags)+int(cat in ('Agency','General','Continuity'))+int(phase=='adjudication' and cat=='Dice')
+        if score:ranked.append((score,i,row))
+    return '\nApproved instructor lessons (general guidance, never mechanical authority): '+json.dumps([x[2]['lesson'][:300] for x in sorted(ranked,key=lambda x:(x[0],x[1]),reverse=True)[:3]],ensure_ascii=False) if ranked else ''
+def training_int(n,low,high):
+    if type(n) is not int or not low<=n<=high:raise ValueError('Enter a whole number from '+str(low)+' to '+str(high))
+    return n
+def training_targets(s,data):
+    target=data.get('target')
+    if target=='party':return sorted(int(i) for i in s['owners'])
+    if type(target) is int and str(target) in s['owners']:return [target]
+    raise ValueError('Choose a claimed party member or the party')
+def training_acceptance(action):
+    return bool(re.search(r'\b(?:i accept|we accept|i agree|we agree|i take the (?:quest|mission)|let.s do (?:it|the mission)|i.ll take (?:it|the mission)|accept (?:the |this )?(?:quest|mission))\b',action,re.I))
+def instructor_action(s,d):
+    op=d.get('op');text=clean(d.get('text',''),600);message=''
+    if op=='lesson':
+        lesson=clean(d.get('lesson',''),300);category=d.get('category','General')
+        if not lesson or category not in TRAINING_CATEGORIES:raise ValueError('Enter a reusable lesson and category')
+        rows=training_lessons()
+        if len(rows)>=500:raise ValueError('Lesson library full; remove older lessons')
+        row={'id':secrets.token_hex(8),'category':category,'lesson':lesson,'tags':clean(d.get('tags',''),150),'enabled':True}
+        rows.append(row);save_training_lessons(rows)
+        message='Training lesson saved: '+lesson
+    elif op=='delete_lesson':
+        rows=training_lessons();new=[x for x in rows if x.get('id')!=d.get('lesson_id')]
+        if len(rows)==len(new):raise ValueError('Lesson not found')
+        save_training_lessons(new);message='Training lesson removed.'
+    elif op=='guide':
+        if not text:raise ValueError('Enter guidance')
+        s['training_direction']=text;message='Instructor direction saved for the next response.'
+    elif op=='cancel_roll':
+        if live_snapshot(s['id']).get('phase')!='awaiting_roll':raise ValueError('No pending roll')
+        clear_live(s['id']);message='Pending roll cancelled. Resubmit the action using Training: no roll or a chosen check.'
+    elif op in ('gold','item','remove_item','xp','restore','custom_item'):
+        targets=training_targets(s,d)
+        if not targets:raise ValueError('No claimed players')
+        effects=[]
+        if op=='gold':
+            total=training_int(d.get('amount'),-1000000,1000000)
+            if total<0:
+                share,rem=divmod(-total,len(targets));amounts=[-(share+int(i<rem)) for i in range(len(targets))]
+            else:
+                share,rem=divmod(total,len(targets));amounts=[share+int(i<rem) for i in range(len(targets))]
+            if any(s['players'][i]['gold']+amount<0 for i,amount in zip(targets,amounts)):raise ValueError('Insufficient gold for removal')
+            for i,amount in zip(targets,amounts):
+                p=s['players'][i];p['gold']+=amount;effects.append(p['name']+' gold '+format(amount,'+d')+' GP (balance '+str(p['gold'])+')')
+        elif op=='xp':
+            amount=training_int(d.get('amount'),1,100000)
+            for i in targets:award_xp(s['players'][i],amount,effects);effects.append(s['players'][i]['name']+' gains '+str(amount)+' XP')
+        elif op=='restore':
+            for i in targets:
+                p=s['players'][i];p['hp']=p['max_hp'];p['energy']=p['max_energy'];effects.append(p['name']+' fully restored')
+        else:
+            item=clean(d.get('item',''),80);quantity=training_int(d.get('amount'),1,10000)
+            if not item:raise ValueError('Enter an item name')
+            if op=='custom_item':
+                if any(k.casefold()==item.casefold() for k in catalog(s)):raise ValueError('Item already exists; use award item')
+                kind=d.get('kind','misc')
+                if kind not in ('misc','weapon','armor','consumable'):raise ValueError('Invalid item type')
+                spec={'kind':kind,'description':clean(d.get('description',''),300),'price':training_int(d.get('price',0),0,100000),'rarity':d.get('rarity','Common')}
+                if spec['rarity'] not in ('Common','Uncommon','Rare','Epic','Legendary'):raise ValueError('Invalid rarity')
+                power=training_int(d.get('power',0),0,100)
+                if kind=='weapon':spec.update(damage=max(1,power),bonus=training_int(d.get('bonus',0),0,10))
+                elif kind=='armor':spec['guard']=power
+                elif kind=='consumable':spec['heal']=max(1,power)
+                s['loot_catalog'][item]=spec
+            elif item not in catalog(s):raise ValueError('Unknown item; create it first')
+            if op=='remove_item' and any(not transferable(s['players'][i],item,quantity) for i in targets):raise ValueError('Not enough unequipped copies')
+            for i in targets:
+                p=s['players'][i];change=-quantity if op=='remove_item' else quantity
+                p['items'][item]=p['items'].get(item,0)+change;sync_inventory(p);effects.append(p['name']+' '+format(change,'+d')+' '+item)
+        message='; '.join(effects)+'.'
+    elif op=='start_combat':
+        if s['combat']:raise ValueError('Combat already active')
+        if dungeon_current(s):raise ValueError('Leave dungeon first')
+        names=[clean(x,60) for x in text.split(',') if x.strip()]
+        if not 1<=len(names)<=4:raise ValueError('Enter one to four enemy names separated by commas')
+        s['combat']=new_encounter(s,names,d.get('boss') is True);message='Instructor starts combat: '+s['combat']['name']+'.'
+    elif op=='end_combat':
+        if not s['combat']:raise ValueError('No combat')
+        s['combat']=None;message='Instructor ends combat without victory rewards.'
+    elif op=='quest':
+        name=clean(d.get('item',''),80);objective=clean(d.get('description',''),240);status=d.get('status')
+        if not name or status not in ('offered','active','completed','failed'):raise ValueError('Enter quest name and status')
+        key=memory_id(name);old=s['world']['quests'].get(key,{})
+        if not old and len(s['world']['quests'])>=80:raise ValueError('Quest journal full')
+        s['world']['quests'][key]={**old,'name':name,'objective':objective or old.get('objective',''),'progress':text or old.get('progress',''),'status':status,'turn':s['turn'],'instructor_locked':True}
+        message='Quest '+name+' is '+status+'.'
+    elif op=='replace_narration':
+        if not text or not complete_sentence(text):raise ValueError('Enter a complete replacement narration')
+        last=next((e for e in reversed(s['log']) if e['speaker']=='Dungeon Master'),None)
+        if not last:raise ValueError('No DM narration to replace')
+        last['text']=text;message='Instructor corrected the last narration; mechanics and turns were not replayed.'
+    else:raise ValueError('Unknown instructor operation')
+    if op not in ('cancel_roll','guide','lesson','delete_lesson','replace_narration'):
+        s['world']['events'].append(message);s['world']['events']=s['world']['events'][-120:]
+    s['log'].append({'speaker':'System','text':message});s['revision']+=1
+    return message
 def test_mode(s):
-    return bool(re.search(r'\bTestMode\b',s.get('settings',{}).get('custom',''),re.I))
+    return training_mode(s) or bool(re.search(r'\bTestMode\b',s.get('settings',{}).get('custom',''),re.I))
 def coaching_prompt(s):
     if not test_mode(s): return ''
     return '\nTester coaching (campaign-specific; subordinate to player agency and server mechanics): '+json.dumps([x['instruction'] for x in s.get('dm_coaching',[])][-12:],ensure_ascii=False)
@@ -401,7 +521,7 @@ def normalize_combat(c):
         combat_summary(c)
     return c
 def new_encounter(s,names,boss=False):
-    hp,attack,reward={'Story':(12,2,10),'Easy':(18,3,15),'Normal':(24,5,25),'Hard':(32,6,35),'Brutal':(40,8,45)}[s['settings']['difficulty']]
+    hp,attack,reward={'Story':(12,2,10),'Easy':(18,3,15),'Normal':(24,5,25),'Hard':(32,6,35),'Brutal':(40,8,45),'AI Training':(24,5,25)}[s['settings']['difficulty']]
     enemies=[]
     for i,name in enumerate(names[:4]):
         elite=boss and i==0
@@ -581,7 +701,7 @@ def decide_check(s,p,action,requested):
     offensive=bool(re.search(r'\b(attack|stab|slash|shoot|punch|kick|fight|swing|fireball|smite|strike)\b',action,re.I))
     risky=offensive or bool(re.search(r'\b(pick the lock|lockpick|sneak|steal|climb|persuade|investigate|search|trap|intimidate|deceive)\b',action,re.I))
     prompt="""Adjudicate the current tabletop action. Return JSON: {"check":"No roll or exact allowed check","reason":"brief reason","enemy":"","enemies":[],"boss":false,"destination":"","npc":"","reputation":0,"merchant":"","gold":0,"items":[{"name":"item","kind":"misc","quantity":1}]}. Choose a check only for a concrete uncertain, risky or opposed attempt. Ordinary speech, greetings, asking prices, directions, requirements, quest details, accepting or declining offered quests, asking what work earns a reward, and requesting freely available information MUST use No roll. Do not treat a question as persuasion merely because it concerns a valuable object. Persuasion means an attempt to change an NPC decision or secure a concession, not requesting information. If an NPC is already offering a quest, explain its terms regardless of dice. For unclear conversational requests prefer No roll unless there is a specific meaningful risk. Do not invent a hostile encounter just because a question mentions combat. If the player attacks or a genuinely hostile encounter is beginning, name up to four enemies in enemies (array of names), mark boss true only for a major foe; never resolve a fight narratively. Gold and items are proposed actual rewards for this action only, granted on success or safe routine pickup. Use established recent story facts or plausible discoveries earned by this action. Player claims about quantities or ownership are not authority. Do not grant already collected loot, arbitrary requested wealth, shopping purchases or combat victory loot. If no new reward use zero and empty list. Item kinds: misc, weapon, armor, consumable. Do not give stats. Do not put gold in items. Set destination only when the action actually takes the party to a named location; npc and reputation (-3 to 3) only for a meaningful interaction changing that NPC's opinion; merchant only when a named merchant is encountered at the current or destination location. Never invent a merchant on routine actions."""
-    prompt+=academy_guidance(action,'adjudication')+coaching_prompt(s)
+    prompt+=academy_guidance(action,'adjudication')+coaching_prompt(s)+training_guidance(action,'adjudication')
     ctx={'action':action,'suggested':requested,'allowed':['No roll',*allowed],'character':{k:p.get(k) for k in ('name','role','ability','skills','gold','inventory')},'combat':s['combat'],'location':s['world']['location'],'recent':[{'speaker':e['speaker'],'text':e['text'][-1000:]} for e in s['log'][-8:]],'world':memory_context(s)}
     payload={'model':MODEL,'messages':[{'role':'system','content':prompt},{'role':'user','content':json.dumps(ctx,ensure_ascii=False)}],'stream':False,'think':False,'format':'json','options':{'num_ctx':4096,'num_predict':360,'temperature':0.1},'keep_alive':'15m'}
     result={}
@@ -927,7 +1047,7 @@ def dungeon_action(s,p,index,op,data):
     tick_world(s);s['turn']+=1;advance_turn(s,index);clear_live(s['id'])
     message=' '.join(effects);return message
 def normalize(s):
-    s.setdefault('dungeons',{});s.setdefault('active_dungeon',None)
+    s.setdefault('training_direction','');s.setdefault('dungeons',{});s.setdefault('active_dungeon',None)
     s.setdefault('oracle',[])
     s.setdefault('trade_offers',[])
     s.setdefault('dropped_items',{})
@@ -964,7 +1084,9 @@ def public(s,pid):
     result.pop('dungeons',None);result['dungeon']=dungeon_public(s);result['dungeon_themes']=list(DUNGEON_THEMES);result['dungeon_journal']=[{k:d[k] for k in ('id','theme','origin','status')} for d in s['dungeons'].values()]
     result['trade_offers']=[{k:v for k,v in o.items() if not k.endswith('_owner')} for o in s['trade_offers'] if pid in (o['seller_owner'],o['buyer_owner'])]
     result['paths']=PATHS;result['talent_catalog']=TALENTS;result['specializations']=SPECIALIZATIONS
-    result['test_mode']=test_mode(s)
+    result['test_mode']=test_mode(s);result['training_mode']=training_mode(s)
+    result['training_lessons']=training_lessons() if training_mode(s) and s.get('lobby_host')==pid else []
+    if s.get('lobby_host')!=pid:result.pop('training_direction',None)
     result['active_player']=turn_info(s) if s['phase']=='active' else None
     result['initiative_order']=combat_initiative(s) if s.get('combat') else []
     result['live_turn']=public_live(s['id'])
@@ -1256,8 +1378,8 @@ def validate_dm_reply(obj,names,settings):
     if not isinstance(obj,dict) or set(obj)!= {'scene','npc_dialogue'}:raise ValueError('Unexpected narration structure')
     scene=obj['scene'];dialogue=obj['npc_dialogue'];pattern=pc_name_pattern(names)
     if not isinstance(scene,str) or not complete_sentence(scene) or len(scene)>1800:raise ValueError('Incomplete scene')
-    if pattern and pattern.search(scene):raise ValueError('Player name in scene narration')
-    if re.search(r'\b(you|your|yours|yourself|yourselves|we|our|ours|i|my|me|us|he|she|they|him|her|them|his|their|the adventurer|the adventurers|the party|the group|the hero|the heroes|the players?)\b',scene,re.I):raise ValueError('Potential player-controlled subject in scene')
+    if pattern and re.search(pattern.pattern+r'\s+(?:said|says|asks|asked|replies|replied|decides|decided|thinks|thought|promises|promised|agrees|agreed|whispers|whispered|shouts|shouted)\b',scene,re.I):raise ValueError('Invented player speech or decision')
+    if re.search(r'\b(?:you|the party|the players?)\s+(?:say|ask|reply|decide|think|promise|agree|whisper|shout|choose|accept|refuse|feel)\b',scene,re.I):raise ValueError('Invented player agency')
     if re.search(r'["“”]|(?:^|\n)\s*[^\n:]{1,80}:|\b(?:said|says|asked|asks|replied|replies|whispered|whispers|declared|declares|shouted|shouts|muttered|mutters|thought|thinks|decided|decides|promised|promises|agreed|agrees|answered|answers|told|tells)\b',scene,re.I):raise ValueError('Dialogue or agency in scene narration')
     if not isinstance(dialogue,list) or len(dialogue)>3:raise ValueError('Invalid dialogue blocks')
     lines=[scene.strip()]
@@ -1285,8 +1407,10 @@ def guarded_narration(messages,settings,context):
     names=[p.get('name','') for p in context.get('party',[])]
     # Also reserve the names of recruited companions; they are controlled by mechanics, not invented dialogue.
     names.extend(context.get('reserved_speakers',[]))
-    rules="""OUTPUT CONTRACT: Return only a JSON object with keys scene and npc_dialogue. scene is a complete paragraph describing ONLY surroundings, NPC observable actions and the consequences of the submitted action, without naming any player character or using pronouns for people (including you, he, she, they, I, we). Use explicit environmental nouns and NPC names instead. No quotations, speech-reporting verbs, or dialogue labels in scene. npc_dialogue is an array of zero to three objects, each with speaker, voice, text. Only genuine non-player characters may speak. Each text is a complete spoken sentence or question, with no embedded quotes, speaker labels or reported player speech, thoughts, feelings or choices. NPCs can address PCs with their names or you, but cannot claim what a PC said, wants or feels. Never add player dialogue, decisions or future actions. NPC names must differ from ALL reserved names. Respond to the immediate situation, introduce at most one meaningful new development, then leave the decision to the players. Short means one or two complete scene sentences plus optional one brief NPC line; never truncate a thought. Medium and Detailed add description, not extra plot turns. Finish every sentence and close the JSON object. No markdown. Example: {"scene":"The iron lock clicks. A lantern illuminates a stairway beyond the gate.","npc_dialogue":[{"speaker":"Gatekeeper","voice":"deep","text":"The passage is open, but the lower chamber is dangerous."}]}"""
+    rules="""OUTPUT CONTRACT: Return only a JSON object with keys scene and npc_dialogue. scene is a complete paragraph describing ONLY surroundings, NPC observable actions and the consequences of the submitted action, without inventing any player speech, emotions, choices or further actions. Names and second-person descriptions of observable consequences are allowed. No quotations, speech-reporting verbs, or dialogue labels in scene. npc_dialogue is an array of zero to three objects, each with speaker, voice, text. Only genuine non-player characters may speak. Each text is a complete spoken sentence or question, with no embedded quotes, speaker labels or reported player speech, thoughts, feelings or choices. NPCs can address PCs with their names or you, but cannot claim what a PC said, wants or feels. Never add player dialogue, decisions or future actions. NPC names must differ from ALL reserved names. Respond to the immediate situation, introduce at most one meaningful new development, then leave the decision to the players. Short means one or two complete scene sentences plus optional one brief NPC line; never truncate a thought. Medium and Detailed add description, not extra plot turns. Finish every sentence and close the JSON object. No markdown. Example: {"scene":"The iron lock clicks. A lantern illuminates a stairway beyond the gate.","npc_dialogue":[{"speaker":"Gatekeeper","voice":"deep","text":"The passage is open, but the lower chamber is dangerous."}]}"""
     # Put the output contract last, next to the current turn, above style/coaching preferences.
+    if context.get('quest_acceptance'):rules+=' '+context['quest_acceptance']
+    if context.get('instructor_direction'):rules+=' Instructor direction for this turn (respect player agency and engine state): '+context['instructor_direction']
     if context.get('conversation'):rules+=' The submitted action is an ordinary conversation or information request. Directly answer the actual question through a named NPC or factual scene description. Give concrete available quest details, objectives, terms, directions or prices when asked. Never demand a roll, invent a failed check, or withhold ordinary information merely to prolong the story. If exact details are unknown, give a useful lead or explain what information is unavailable. Do not invent a mechanical reward or transfer ownership.'
     base=[*messages,{'role':'user','content':rules+' Reserved speaker names: '+json.dumps(names,ensure_ascii=False)}]
     error=''
@@ -1299,7 +1423,7 @@ def guarded_narration(messages,settings,context):
             error=str(exc)[:180];print('DM narration rejected (attempt '+str(attempt+1)+'): '+error,flush=True)
     return safe_narration_fallback(context)
 TONES={'Classic':'Grounded heroic adventure','Chaos':'Playful, strange adventure; not random nonsense','Comedy':'Character-driven humor and witty dialogue','Dark storyteller':'Somber, atmospheric fantasy','Horror':'Suspense and dread','Cinematic':'Vivid, dramatic adventure','Custom':'Follow the campaign style preference'}
-DIFFICULTY={'Story':5,'Easy':8,'Normal':12,'Hard':15,'Brutal':18}
+DIFFICULTY={'Story':5,'Easy':8,'Normal':12,'Hard':15,'Brutal':18,'AI Training':12}
 def dm_settings(d,mode='Classic'):
     mode=mode if mode in TONES else 'Classic'
     def pick(k,choices,default):
@@ -1355,6 +1479,7 @@ def merge_memory(s,proposal,turn):
                 val=row.get(field)
                 if isinstance(val,str) and val.strip(): rec[field]=clean(val,240)
             if key=='quests':
+                if old.get('instructor_locked'):continue
                 status=row.get('status',old.get('status','active'))
                 rec['status']=status if isinstance(status,str) and status in ('active','completed','failed') else old.get('status','active')
                 if old.get('status') in ('completed','failed'): rec['status']=old['status']
@@ -1408,7 +1533,7 @@ class Handler(BaseHTTPRequestHandler):
         return True
     def do_GET(self):
         if self.path=='/api/health':
-            if self.allowed(): self.reply(200,{'model':MODEL,'version':'0.24.2','mode':'private-multiplayer'})
+            if self.allowed(): self.reply(200,{'model':MODEL,'version':'0.24.3','mode':'private-multiplayer'})
             return
         if self.path.startswith('/api/live/'):
             if not self.allowed(): return
@@ -1592,6 +1717,15 @@ class Handler(BaseHTTPRequestHandler):
                     w['party_notes'].append(note); w['party_notes']=w['party_notes'][-50:]
                     s['revision']+=1; save(s); self.reply(200,public(s,self.pid)); return
                 finally: LOCK.release()
+            if self.path=='/api/training':
+                if not LOCK.acquire(blocking=False):self.reply(409,{'error':'DM busy; retry when idle'});return
+                try:
+                    s=load(d['id'])
+                    if s['phase']!='active' or not training_mode(s) or s.get('lobby_host')!=self.pid:self.reply(403,{'error':'Only the AI Training campaign host may use instructor controls'});return
+                    if d.get('revision')!=s['revision']:self.reply(409,{'error':'Campaign changed; refresh and retry'});return
+                    if live_snapshot(s['id']).get('phase')=='awaiting_roll' and d.get('op') not in ('cancel_roll','guide','lesson','delete_lesson'):raise ValueError('Cancel or finish the pending roll first')
+                    instructor_action(s,d);save(s);self.reply(200,public(s,self.pid));return
+                finally:LOCK.release()
             if self.path=='/api/mechanics':
                 if not LOCK.acquire(blocking=False):
                     self.reply(409,{'error':'Another action is resolving'}); return
@@ -1916,7 +2050,12 @@ class Handler(BaseHTTPRequestHandler):
                     if not isinstance(requested,str): raise ValueError('Invalid check')
                     set_live(s['id'],turn=s['turn'],player=index,name=p['name'],action=action,roll=None,text='',phase='deciding',error='',reason='',check='',nonce='')
                     try:
-                        check,reason,plan=decide_check(s,p,action,requested)
+                        if training_mode(s) and s.get('lobby_host')==self.pid and requested.startswith('Training: '):
+                            override=requested[len('Training: '):]
+                            if override=='No roll':check,reason,plan='No roll','Instructor requested no roll.',{'conversation':not s['combat']}
+                            elif override in ('Unmodified',*ATTRIBUTES,*SKILLS) and not s['combat']:check,reason,plan=override,'Instructor requested this check.',{}
+                            else:raise ValueError('Choose a valid training check outside combat')
+                        else:check,reason,plan=decide_check(s,p,action,requested)
                         plan['target']=d.get('target','');plan['ally']=d.get('ally')
                     except ValueError:
                         clear_live(s['id']); raise
@@ -2065,9 +2204,14 @@ class Handler(BaseHTTPRequestHandler):
                     apply_world_plan(s,plan,effects)
                 tick_world(s)
                 context={'mechanical_effects':effects,'combat':s['combat'],'title':s['title'],'personality':s['mode'],'party':[{k:p.get(k) for k in ('name','species','role','ability','hp','energy','level')} for p in s['players']],'history':history_context(s),'world_memory':memory_context(s),'settings':settings,'difficulty_threshold':dc,'action':action,'acting_player':p['name'],'d20':die,'check':check,'modifier':bonus,'total':total,'energy_cost':energy_cost,'outcome':outcome}
+                if training_mode(s) and training_acceptance(action):
+                    offered=[q for q in s['world']['quests'].values() if q.get('status')=='offered']
+                    if len(offered)==1:offered[0]['status']='active';offered[0]['turn']=s['turn'];offered[0]['instructor_locked']=True;effects.append('Quest accepted: '+offered[0]['name']+'.')
+                    context['quest_acceptance']='The player accepted a mission. Do not ask for acceptance again; provide the next concrete step.'
                 context['conversation']=bool(plan.get('conversation')) or (check=='No roll' and social_intent(action)=='information')
                 context['reserved_speakers']=[pet['name'] for member in s['players'] for pet in member.get('companions',[])]
-                messages=[{'role':'system','content':dm_prompt(settings)+academy_guidance(action,'narration')+coaching_prompt(s)},{'role':'user','content':json.dumps(context,ensure_ascii=False)}]
+                context['instructor_direction']=s.get('training_direction','') if training_mode(s) else ''
+                messages=[{'role':'system','content':dm_prompt(settings)+academy_guidance(action,'narration')+coaching_prompt(s)+training_guidance(action,'narration')},{'role':'user','content':json.dumps(context,ensure_ascii=False)}]
                 roll_event={'type':'no_roll','check':check,'outcome':outcome} if die is None else {'type':'roll','value':die,'outcome':outcome,'dc':dc,'bonus':bonus,'total':total,'check':check}
                 set_live(s['id'],turn=s['turn'],player=index,name=p['name'],action=action,roll=roll_event,text='',phase='narrating',error='',nonce='')
                 connected=True
@@ -2082,6 +2226,7 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     emit(roll_event)
                     narration=guarded_narration(messages,settings,context)
+                    s['training_direction']=''
                     set_live(s['id'],text=narration)
                     emit({'type':'text','text':narration})
                     s['log'] += [{'speaker':p['name'],'text':action},{'speaker':'Dice','text':'No roll required — routine action' if die is None else f'{check}: D20 {die} {bonus:+d} = {total} (target {dc}) — {outcome}'},{'speaker':'Dungeon Master','text':narration}]
@@ -2168,7 +2313,7 @@ if __name__=='__main__':
         recover_campaign(); sys.exit(0)
     if '--delete-campaign' in sys.argv:
         archive_campaign(); sys.exit(0)
-    print('Loreless Realms v0.24.2 — Local Art Engine')
+    print('Loreless Realms v0.24.3 — Local Art Engine')
     print('Open http://127.0.0.1:8765')
     print('Host access code: '+TOKEN)
     print('Keep this window open. Do not expose port 8765 or Ollama to the public internet.')
