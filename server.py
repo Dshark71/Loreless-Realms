@@ -123,6 +123,95 @@ CATALOG={
  'Healing potion':{'kind':'consumable','price':10,'heal':8},
  'Energy tonic':{'kind':'consumable','price':8,'energy':4},
  'Travel pack':{'kind':'misc','price':5}}
+MATERIALS={
+ 'Iron ore':{'price':4,'description':'Metal for forging and reinforcement.'},
+ 'Timber':{'price':3,'description':'Wood for handles and staves.'},
+ 'Hide':{'price':4,'description':'Leatherworking and armor material.'},
+ 'Healing herb':{'price':3,'description':'Medicinal alchemy ingredient.'},
+ 'Mana bloom':{'price':4,'description':'Energy-restoring alchemy ingredient.'},
+ 'Arcane dust':{'price':6,'description':'Magical catalyst for upgrades and sockets.'},
+ 'Fire gem':{'price':12,'element':'Fire','description':'Adds fire damage to a socketed weapon.'},
+ 'Frost gem':{'price':12,'element':'Frost','description':'Adds frost damage to a socketed weapon.'},
+ 'Storm gem':{'price':12,'element':'Lightning','description':'Adds lightning damage to a socketed weapon.'},
+ 'Void gem':{'price':12,'element':'Arcane','description':'Adds arcane damage to a socketed weapon.'}
+}
+CATALOG.update({k:{**v,'kind':'misc','material':True,'rarity':'Uncommon' if v.get('element') else 'Common'} for k,v in MATERIALS.items()})
+CATALOG.update({
+ 'Greater healing potion':{'kind':'consumable','price':20,'heal':14,'rarity':'Uncommon'},
+ 'Greater energy tonic':{'kind':'consumable','price':18,'energy':7,'rarity':'Uncommon'},
+ 'Restoration elixir':{'kind':'consumable','price':30,'heal':12,'energy':5,'rarity':'Rare'},
+ 'Forged longsword':{'kind':'weapon','price':42,'damage':7,'bonus':1,'level_required':2,'rarity':'Uncommon'},
+ 'Runic staff':{'kind':'weapon','price':48,'damage':6,'bonus':2,'element':'Arcane','element_damage':2,'level_required':3,'rarity':'Rare'},
+ 'Reinforced leather':{'kind':'armor','price':32,'guard':3,'level_required':2,'rarity':'Uncommon'},
+ 'Forged plate':{'kind':'armor','price':55,'guard':5,'level_required':3,'rarity':'Rare'}
+})
+RECIPES={
+ 'Healing potion':{'skill':'Alchemy','level':1,'gold':0,'materials':{'Healing herb':2}},
+ 'Energy tonic':{'skill':'Alchemy','level':1,'gold':0,'materials':{'Mana bloom':2}},
+ 'Greater healing potion':{'skill':'Alchemy','level':2,'gold':2,'materials':{'Healing herb':3,'Arcane dust':1}},
+ 'Greater energy tonic':{'skill':'Alchemy','level':2,'gold':2,'materials':{'Mana bloom':3,'Arcane dust':1}},
+ 'Restoration elixir':{'skill':'Alchemy','level':3,'gold':4,'materials':{'Healing herb':3,'Mana bloom':3,'Arcane dust':2}},
+ 'Forged longsword':{'skill':'Smithing','level':2,'gold':6,'materials':{'Iron ore':4,'Timber':1}},
+ 'Runic staff':{'skill':'Smithing','level':3,'gold':8,'materials':{'Timber':3,'Arcane dust':3}},
+ 'Reinforced leather':{'skill':'Smithing','level':2,'gold':5,'materials':{'Hide':4,'Iron ore':1}},
+ 'Forged plate':{'skill':'Smithing','level':3,'gold':10,'materials':{'Iron ore':6,'Hide':2}}
+}
+GATHER_TYPES={'Mine ore':['Iron ore'],'Collect timber':['Timber'],'Collect hides':['Hide'],'Forage herbs':['Healing herb','Mana bloom'],'Search arcane deposits':['Arcane dust']}
+def crafting_defaults(p):
+    p.setdefault('crafting',{'Smithing':0,'Alchemy':0,'Enchanting':0})
+    p.setdefault('gathered',{})
+def crafting_rank(p,skill):
+    return 1+min(4,p['crafting'].get(skill,0)//3)
+def can_pay(p,materials,gold):
+    return p['gold']>=gold and all(p['items'].get(k,0)>=n for k,n in materials.items())
+def pay_materials(p,materials,gold):
+    if not can_pay(p,materials,gold):raise ValueError('Insufficient materials or gold')
+    for k,n in materials.items():p['items'][k]-=n
+    p['gold']-=gold
+def gather_material(s,p,choice):
+    if choice not in GATHER_TYPES:raise ValueError('Choose a gathering activity')
+    w=world_defaults(s);loc=memory_id(w.get('location',''))
+    if not loc:raise ValueError('Explore a location first')
+    key=loc+'|'+choice
+    if p['gathered'].get(key)==w['day']:raise ValueError('This resource is depleted for you until the next in-game day')
+    material=secrets.choice(GATHER_TYPES[choice]);qty=1+secrets.randbelow(2)
+    p['gathered'][key]=w['day'];p['items'][material]=p['items'].get(material,0)+qty
+    if choice=='Search arcane deposits' and secrets.randbelow(100)<20:
+        gem=secrets.choice([k for k,v in MATERIALS.items() if v.get('element')]);p['items'][gem]=p['items'].get(gem,0)+1
+        return p['name']+' gathers '+str(qty)+' '+material+' and a '+gem+'.'
+    return p['name']+' gathers '+str(qty)+' '+material+'.'
+def forge_variant(s,p,item,op,gem=None):
+    spec=catalog(s).get(item,{})
+    if spec.get('kind') not in ('weapon','armor') or p['items'].get(item,0)<1:raise ValueError('Choose equipment you own')
+    rank=spec.get('upgrade',0)
+    new=dict(spec);root=spec.get('base_name',item)
+    if op=='upgrade':
+        if rank>=3:raise ValueError('Maximum upgrade +3')
+        mats={'Iron ore':2+rank,'Arcane dust':1+rank};gold=5*(rank+1)
+        if crafting_rank(p,'Smithing')<rank+1:raise ValueError('Increase Smithing rank first')
+        new['upgrade']=rank+1
+        if spec['kind']=='weapon':new['damage']=spec['damage']+1
+        else:new['guard']=spec['guard']+1
+        skill='Smithing'
+    elif op=='socket':
+        if spec['kind']!='weapon' or spec.get('socket'):raise ValueError('Only an unsocketed weapon can receive a socket')
+        mats={'Iron ore':2,'Arcane dust':2};gold=8;new['socket']=True;skill='Enchanting'
+    elif op=='enchant':
+        if spec['kind']!='weapon' or not spec.get('socket') or spec.get('gem'):raise ValueError('Choose an empty weapon socket')
+        if gem not in MATERIALS or not MATERIALS[gem].get('element'):raise ValueError('Choose an elemental gem')
+        mats={gem:1,'Arcane dust':1};gold=5
+        new['gem']=gem;new['element']=MATERIALS[gem]['element'];new['element_damage']=max(2,spec.get('element_damage',0));skill='Enchanting'
+    else:raise ValueError('Unknown equipment modification')
+    # Each modified copy gets an independent catalog record; other copies and players are untouched.
+    name=root+(' +'+str(new['upgrade']) if new.get('upgrade') else '')+(' ['+new['gem']+']' if new.get('gem') else ' [Socketed]' if new.get('socket') else '')+' #'+secrets.token_hex(3)
+    if name in catalog(s):raise ValueError('Try again')
+    pay_materials(p,mats,gold)
+    new['base_name']=root;new['price']=spec.get('price',10)+gold
+    new['description']='Customized at the adventurer workshop.'
+    s['loot_catalog'][name]=new;p['items'][item]-=1;p['items'][name]=1
+    if p['equipment'].get(spec['kind'])==item and p['items'][item]==0:p['equipment'][spec['kind']]=name
+    p['crafting'][skill]+=1
+    return p['name']+' creates '+name+'.'
 ENCOUNTERS=[
  {'name':'Tavern training construct','hp':18,'attack':4,'reward':15},
  {'name':'Rogue clockwork sentinel','hp':24,'attack':5,'reward':25},
@@ -231,6 +320,12 @@ def finish_encounter(s,combat,effects):
         if 'Second wind' in member['talents']:member['energy']=min(member['max_energy'],member['energy']+2)
         loot=generate_loot(s,combat['name']);member['items'][loot]=member['items'].get(loot,0)+1;sync_inventory(member)
         effects.append(member['name']+' receives '+str(gold)+' GP and '+loot+'.')
+        material=secrets.choice(['Iron ore','Hide','Timber','Healing herb','Mana bloom','Arcane dust']);qty=1+int(any(e.get('boss') for e in combat['enemies']))
+        member['items'][material]=member['items'].get(material,0)+qty
+        effects.append(member['name']+' salvages '+str(qty)+' '+material+'.')
+        if any(e.get('boss') for e in combat['enemies']) or secrets.randbelow(100)<10:
+            gem=secrets.choice([k for k,v in MATERIALS.items() if v.get('element')]);member['items'][gem]=member['items'].get(gem,0)+1;effects.append(member['name']+' finds '+gem+'.')
+        sync_inventory(member)
     effects.append('Encounter won: party rewards distributed.');s['combat']=None
 def combat_round(s,index,effects):
     c=s['combat']
@@ -505,7 +600,7 @@ def normalize(s):
     s.setdefault('combat',None)
     normalize_combat(s['combat'])
     for p in s['players']: inventory_defaults(p)
-    for p in s['players']: character_defaults(p)
+    for p in s['players']: character_defaults(p);crafting_defaults(p)
     s.setdefault('settings',dm_settings({},s.get('mode','Classic')))
     s.setdefault('phase','active')
     s.setdefault('owners',{})
@@ -523,7 +618,7 @@ def public(s,pid):
     result['active_player']=turn_info(s) if s['phase']=='active' else None
     result['initiative_order']=combat_initiative(s) if s.get('combat') else []
     result['live_turn']=public_live(s['id'])
-    result['catalog']=catalog(s)
+    result['catalog']=catalog(s);result['recipes']=RECIPES;result['materials']=MATERIALS;result['gather_types']=GATHER_TYPES
     result['encounters']=ENCOUNTERS
     merchant=local_merchant(s)
     result['local_merchant']=merchant
@@ -879,7 +974,7 @@ class Handler(BaseHTTPRequestHandler):
         return True
     def do_GET(self):
         if self.path=='/api/health':
-            if self.allowed(): self.reply(200,{'model':MODEL,'version':'0.20.0','mode':'private-multiplayer'})
+            if self.allowed(): self.reply(200,{'model':MODEL,'version':'0.21.0','mode':'private-multiplayer'})
             return
         if self.path.startswith('/api/live/'):
             if not self.allowed(): return
@@ -1074,7 +1169,16 @@ class Handler(BaseHTTPRequestHandler):
                     p=s['players'][index]; op=d.get('op'); item=d.get('item','')
                     c=s['combat']; spec=catalog(s).get(item) if isinstance(item,str) else None
                     if live_snapshot(s['id']).get('phase')=='awaiting_roll':raise ValueError('Finish or pass the pending dice roll before changing inventory or character state')
-                    if op in ('choose_path','attribute','talent','companion','learn_spell','specialize','multiclass','equip_spell'):
+                    if op in ('gather','craft','upgrade','socket','enchant'):
+                        if c or p['hp']<=0:raise ValueError('Workshop actions require a conscious character outside combat')
+                        if op=='gather':message=gather_material(s,p,item)
+                        elif op=='craft':
+                            recipe=RECIPES.get(item)
+                            if not recipe:raise ValueError('Unknown recipe')
+                            if crafting_rank(p,recipe['skill'])<recipe['level']:raise ValueError('Crafting skill rank too low')
+                            pay_materials(p,recipe['materials'],recipe['gold']);p['items'][item]=p['items'].get(item,0)+1;p['crafting'][recipe['skill']]+=1;message=p['name']+' crafts '+item+'.'
+                        else:message=forge_variant(s,p,item,op,d.get('gem'))
+                    elif op in ('choose_path','attribute','talent','companion','learn_spell','specialize','multiclass','equip_spell'):
                         if c or live_snapshot(s['id']).get('phase')=='awaiting_roll':raise ValueError('Develop characters outside combat')
                         if op=='choose_path':
                             if p['path'] or item not in PATHS:raise ValueError('Choose one permanent path')
@@ -1618,7 +1722,7 @@ if __name__=='__main__':
         recover_campaign(); sys.exit(0)
     if '--delete-campaign' in sys.argv:
         archive_campaign(); sys.exit(0)
-    print('Loreless Realms v0.20.0 — Local Art Engine')
+    print('Loreless Realms v0.21.0 — Local Art Engine')
     print('Open http://127.0.0.1:8765')
     print('Host access code: '+TOKEN)
     print('Keep this window open. Do not expose port 8765 or Ollama to the public internet.')
