@@ -11,7 +11,7 @@ function menu(){stopSpeech();document.body.classList.remove('in-adventure');$('s
 async function listCampaigns(){const entries=await json('/api/campaigns');const box=$('saved');box.replaceChildren();if(!entries.length){box.textContent='No saved adventures yet.';return}for(const e of entries){const b=document.createElement('button');b.textContent=e.title;const info=document.createElement('small');info.textContent=(e.phase==='lobby'?'Open lobby':'Turn '+e.turn)+' · '+e.players.join(', ');b.append(info);b.onclick=()=>task(async()=>{state=await json('/api/campaign/'+encodeURIComponent(e.id));$('live').textContent='';render();status('Campaign loaded')});const row=document.createElement('div');row.className='saved-campaign-row';row.append(b);if(e.can_delete){const del=document.createElement('button');del.type='button';del.className='delete-campaign';del.textContent='Delete';del.setAttribute('aria-label','Delete '+e.title);del.onclick=()=>{if(!confirm('Delete "'+e.title+'" for EVERY player? A recovery copy will remain on the host.'))return;task(async()=>{await json('/api/campaign/delete',{id:e.id,confirm:e.id});if(state?.id===e.id){state=null;menu()}if(storage.get(LAST)===e.id)storage.remove(LAST);await listCampaigns();status('Campaign deleted from active list')})};row.append(del)}box.append(row)}}
 async function connect(resume=false){
 if(!resume){const code=$('token').value.trim(),name=$('profileName').value.trim();if(!code){status('Enter your host access code');return}if(!name){status('Enter your unique player username');return}await json('/api/login',{code,name,remember:$('remember').checked});if($('remember').checked)storage.set('lr-profile-name',name);$('token').value='';}
-const health=await json('/api/health');if(health.version!=='0.21.0')throw Error('Update host to v0.21.0');storage.remove(KEY);$('forget').hidden=false;menu();status('Host connected · '+health.model+' · v0.21.0'+(!resume&&$('remember').checked?' · persistent login requested':''));await listCampaigns();
+const health=await json('/api/health');if(health.version!=='0.22.0')throw Error('Update host to v0.22.0');storage.remove(KEY);$('forget').hidden=false;menu();status('Host connected · '+health.model+' · v0.22.0'+(!resume&&$('remember').checked?' · persistent login requested':''));await listCampaigns();
 const invite=new URLSearchParams(location.search).get('campaign');const last=invite||(resume&&storage.get(LAST));if(last){try{state=await json('/api/campaign/'+encodeURIComponent(last));render();status('Adventure resumed')}catch(e){status(e.message)}}
 }
 $('forget').onclick=()=>task(async()=>{stopSpeech();await json('/api/logout',{});storage.remove(KEY);storage.remove(LAST);storage.remove('lr-profile-name');state=null;$('token').value='';$('remember').checked=false;$('setup').hidden=true;$('game').hidden=true;$('lobby').hidden=true;$('forget').hidden=true;status('Disconnected on this device')});
@@ -117,7 +117,7 @@ function renderChecks(){
  previewCheck();
 }
 function previewCheck(){const p=state?.players[Number($('actor').value)],c=$('check').value;$('checkPreview').textContent=!p||!state.mine.length?'Claim a character first':c==='Signature ability'?'Uses '+p.ability+'; costs 2 energy':c==='Mastery ability'?state.specializations[p.specialization].ability+' · 4 energy':c==='Secondary ability'?state.paths[p.secondary_path].ability+' · 3 energy':c==='Taunt'?'Draw single-target enemy attacks and defend this round':c==='Expose weakness'?'Next hit on chosen enemy this round gains 3 damage':c==='Prepare'?'Next offensive roll gains +3':c==='Sweep attack'?'Costs 2 energy; hits all living enemies on success':c==='Rest'?'Successful breather restores 3 energy':c==='Auto'?'DM decides whether a roll is necessary':'Suggested check modifier: '+signed(checkBonus(p,c))}
-$('actor').onchange=()=>{renderChecks();renderMechanics();renderVisuals();renderTurn(currentLive)};$('check').onchange=previewCheck;
+$('actor').onchange=()=>{renderChecks();renderMechanics();renderVisuals();renderCivilization();renderTurn(currentLive)};$('check').onchange=previewCheck;
 
 const choose=a=>a[Math.floor(Math.random()*a.length)];
 function shuffle(a){a=[...a];for(let i=a.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[a[i],a[j]]=[a[j],a[i]]}return a}
@@ -266,7 +266,7 @@ function renderWorkshop(p){
  box.append(node('h3','','Materials'));const mats=Object.keys(state.materials||{}).filter(k=>p.items[k]>0);box.append(node('p','',mats.map(k=>k+' ×'+p.items[k]).join(' · ')||'No materials yet.'));
  box.append(node('h3','','Gather resources'),node('small','','Each gathering activity is available once per character, location and in-game day. Explore or advance the story to replenish resources.'));
  const locationKey=Object.keys(state.world.locations||{}).find(k=>state.world.locations[k].name===state.world.location);
- for(const [name,materials] of Object.entries(state.gather_types||{})){const depleted=p.gathered?.[locationKey+'|'+name]===state.world.day;card(name,depleted?'Depleted until next in-game day':materials.join(' or ')+' · 1–2 materials','gather',{item:name},depleted||!locationKey)}
+ for(const [name,materials] of Object.entries(state.gather_types||{})){const depleted=p.gathered?.[locationKey+'|'+name]===state.world.day;card(name,depleted?'Depleted until next in-game day':materials.join(' or ')+(state.local_civilization?.resources.includes(name)?' · 2–3 materials (regional bonus)':' · 1–2 materials'),'gather',{item:name},depleted||!locationKey)}
  box.append(node('h3','','Recipe book'));
  for(const [name,r] of Object.entries(state.recipes||{}))card(name,r.skill+' rank '+r.level+' · '+cost(r.materials,r.gold)+' · '+describeItem(state.catalog[name]),'craft',{item:name},rank(r.skill)<r.level||!pay(r.materials,r.gold));
  box.append(node('h3','','Equipment forge'),node('small','','Modify one owned copy. Upgrades cap at +3; weapons can have one elemental gem. Existing copies are not changed.'));
@@ -287,7 +287,7 @@ function renderMechanics(){
  $('encounterChoice').replaceChildren(...state.encounters.map((e,i)=>new Option(e.name+' · '+e.hp+' HP',i)));
  if(chosen!=='')$('encounterChoice').value=chosen;
  $('equipmentStatus').textContent=p?'Weapon: '+(p.equipment.weapon||'None')+' · Armor: '+(p.equipment.armor||'None')+' · Gold: '+p.gold:'Claim a character first';
- $('merchantTitle').textContent=state.local_merchant?.name||'No local merchant';$('merchantHint').textContent=state.local_merchant?'Finite local stock · available outside combat':'Explore or ask in the story for a merchant.';
+ $('merchantTitle').textContent=state.local_merchant?.name||'No local merchant';$('merchantHint').textContent=state.local_merchant?'Daily restocking · regional prices · available outside combat':'Explore or ask in the story for a merchant.';
  const inv=$('inventoryItems'),shop=$('shopItems');inv.replaceChildren();shop.replaceChildren();renderExchange(p,c);
  renderBackpack(p);renderWorkshop(p);
  if(!p)return;
@@ -443,7 +443,21 @@ function renderWorldMap(w){
 $('atlasZoomIn').onclick=()=>{atlasZoom=Math.min(1.6,atlasZoom+.2);if(state)renderWorldMap(state.world)};
 $('atlasZoomOut').onclick=()=>{atlasZoom=Math.max(.6,atlasZoom-.2);if(state)renderWorldMap(state.world)};
 $('atlasCenter').onclick=()=>{if(!state)return;const current=Object.entries(state.world.locations).find(([k,l])=>l.name===state.world.location)?.[0];if(current)atlasSelected=current;renderWorldMap(state.world);const pin=$('worldMap').querySelector('.atlas-pin.here');if(pin){const map=$('worldMap');map.scrollLeft=pin.offsetLeft-map.clientWidth/2;map.scrollTop=pin.offsetTop-map.clientHeight/2}};
+function renderCivilization(){
+ const box=$('civilizationPanel');box.replaceChildren();
+ const region=state.local_civilization,p=state.mine.length?state.players[Number($('actor').value)]:null;
+ if(!region){box.append(node('p','','Explore a location to discover its civilization.'));return}
+ const card=node('div','character-card');card.append(node('h3','',state.world.location+' · '+region.region),node('p','','Influence: '+region.faction),meter('Prosperity',region.prosperity,100),node('p','',region.event+' · Market '+region.market+'% of base price'),node('p','','Abundant resources: '+region.resources.join(', ')));box.append(card);
+ const blocked=!p||!!state.combat||p.hp<=0;
+ const button=(parent,label,op,extra,disabled=false)=>{const b=node('button','',label);b.disabled=blocked||disabled;b.onclick=()=>{if(confirm(label+'?'))mechanic(op,extra)};parent.append(b)};
+ box.append(node('h3','','Factions'));
+ for(const [name,spec] of Object.entries(state.factions||{})){const row=node('div','character-card');row.append(node('strong','',name+(p?.faction===name?' · Member':'')),node('p','',spec.description),node('p','','Standing: '+(p?.faction_rep?.[name]||0)+' / 100 · Rival: '+spec.rival));if(p?.faction===name)button(row,'Leave faction','leave_faction',{});else if(name===region.faction&&!p?.faction)button(row,'Join '+name,'join_faction',{item:name});box.append(row)}
+ box.append(node('h3','','Guild contract board'));
+ if(p){const contract=p.contract||state.contract_offers?.[$('actor').value];if(contract){const row=node('div','character-card');row.append(node('strong','',contract.title),node('p','',contract.faction+' · '+contract.reward+' GP · '+contract.xp+' XP'),node('p','','Return to: '+(state.world.locations[contract.location]?.name||contract.location)));const progress=contract.kind==='delivery'?(p.items[contract.item]||0):contract.progress;row.append(node('p','','Progress: '+progress+'/'+contract.quantity));if(p.contract){const local=state.world.locations[contract.location]?.name===state.world.location;button(row,'Complete contract','complete_contract',{},!local||progress<contract.quantity);button(row,'Abandon contract','abandon_contract',{})}else button(row,'Accept contract','accept_contract',{});box.append(row)}else box.append(node('p','','No new contract available here today.'));box.append(node('small','','Completed contracts: '+p.contracts_done))}
+ box.append(node('h3','','Regional news'));for(const b of (state.world.civilization?.bulletins||[]).slice(-12).reverse())box.append(node('p','','Day '+b.day+' · '+b.location+' — '+b.text));
+}
 function renderWorld(){
+ renderCivilization();
  const w=state.world;
  renderWorldMap(w);
  $('worldLocation').textContent='Current location: '+(w.location||'Not established');
