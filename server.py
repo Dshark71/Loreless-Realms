@@ -525,6 +525,23 @@ def academy_guidance(action,phase):
         relevant=[x[phase] for x in ranked if any(tag in words for tag in x['tags'])][:2]
         return '\nDM academy: '+data['core']+' '+ ' '.join(relevant)
     except (OSError,ValueError,KeyError,TypeError):return ''
+def social_intent(action):
+    # Positive recognition of questions, not a blanket exemption for any sentence ending in '?'.
+    t=action.casefold().strip().replace('’',"'").strip('"“”')
+    risky=r'\b(?:persuad\w*|convinc\w*|intimidat\w*|deceiv\w*|threaten\w*|brib\w*|blackmail\w*|haggl\w*|bluff\w*|seduc\w*|trick\w*|demand\w*|negotiate|lie to|force|steal|pickpocket|pick the lock|lockpick|sneak|attack|stab|slash|shoot|punch|kick|smite|search|investigate|climb|disarm)\b'
+    influence=r'\b(?:give me|give us|lend me|lend us|let me|let us|allow me|allow us|grant me|grant us|sell (?:it|that|this|the \w+) (?:for less|cheaper)|lower (?:the |your )?price|discount|waive|for free|join (?:me|us)|help (?:me|us) fight|reveal (?:your |the )?secret)\b'
+    # Asking about requirements is informational even when the topic is risky.
+    informational=bool(re.search(r'\b(?:what (?:is|are|was|were|does|do|did|kind|sort|would|could|can|should)|how (?:much|many|long|far|can|could|do|does|would)|where (?:is|are|can|could|do|does)|when (?:is|are|can|do|does)|who (?:is|are|was|were|can|do)|why (?:is|are|do|does|did)|is there|are there|any (?:quests|jobs|work|way)|tell me (?:about|what|where|how)|explain|describe|what about)\b',t))
+    speaking=bool(re.search(r'^(?:i\s+)?(?:ask|talk|speak|say|greet|thank|introduce|chat|discuss|inquire|accept|agree to|decline)\b',t))
+    basic_question=bool(re.match(r'^(?:hey[,\s]+)?(?:what|where|when|who|why|how|is there|are there|do you have|have you|can you tell|could you tell)\b',t))
+    # Mixed actions must not be exempted because one clause asks a question.
+    mixed=bool(re.search(r'\b(?:and then|then i|and i|while i|before i|after i)\s+(?:attack|stab|shoot|steal|sneak|pick|persuade|convince|threaten|search|climb|lie|try|grab|take|force|demand)\b',t))
+    if mixed:return 'uncertain'
+    if re.search(influence,t) and not re.search(r'\b(?:how (?:can|could|do|would)|what (?:would|could|can|do)|is there (?:anything|a way)|what would it take)\b',t):return 'influence'
+    if re.search(r'\b(?:i (?:try to |attempt to )?|(?:and|then) )?(?:persuade|convince|intimidate|deceive|threaten|bribe|blackmail|haggle|bluff|demand|negotiate)\b',t) and not (informational and (speaking or basic_question)):return 'influence'
+    if (informational and (speaking or basic_question or t.endswith('?'))) or (speaking and not re.search(risky,t) and not re.search(influence,t)):return 'information'
+    if re.match(r'^(?:i\s+)?(?:accept|decline)\s+(?:the |a |this |that )?(?:quest|offer|job|contract)\b',t):return 'information'
+    return 'uncertain'
 def decide_check(s,p,action,requested):
     allowed=['Unmodified',*ATTRIBUTES,*SKILLS]
     if p.get('ability') and p['energy']>=2: allowed.append('Signature ability')
@@ -552,9 +569,18 @@ def decide_check(s,p,action,requested):
     if requested=='Rest' and s['combat']:raise ValueError('Rest is unavailable during combat')
     if requested in ('Combat attack','Signature ability','Rest') and requested not in allowed:
         raise ValueError('That mechanical action is unavailable')
+    intent=social_intent(action)
+    if not s['combat'] and requested in ('Auto','No roll') and intent=='information':
+        return 'No roll','Ordinary conversation and information requests require no dice.',{'conversation':True}
+    if requested=='No roll':raise ValueError('Use Auto for uncertain actions; conversation does not require a roll')
+    if not s['combat'] and requested=='Auto' and intent=='influence':
+        check='Persuasion'
+        if re.search(r'\b(threaten\w*|intimidat\w*|blackmail\w*)\b',action,re.I):check='Intimidation'
+        elif re.search(r'\b(deceiv\w*|bluff\w*|lie to|trick\w*)\b',action,re.I):check='Deception'
+        return check if check in allowed else 'charisma','An attempt to change an NPC decision requires a check.',{}
     offensive=bool(re.search(r'\b(attack|stab|slash|shoot|punch|kick|fight|swing|fireball|smite|strike)\b',action,re.I))
     risky=offensive or bool(re.search(r'\b(pick the lock|lockpick|sneak|steal|climb|persuade|investigate|search|trap|intimidate|deceive)\b',action,re.I))
-    prompt="""Adjudicate the current tabletop action. Return JSON: {"check":"No roll or exact allowed check","reason":"brief reason","enemy":"","enemies":[],"boss":false,"destination":"","npc":"","reputation":0,"merchant":"","gold":0,"items":[{"name":"item","kind":"misc","quantity":1}]}. Choose a check for risky, uncertain or opposed attempts. No roll only for safe routine actions. If the player attacks or a genuinely hostile encounter is beginning, name up to four enemies in enemies (array of names), mark boss true only for a major foe; never resolve a fight narratively. Gold and items are proposed actual rewards for this action only, granted on success or safe routine pickup. Use established recent story facts or plausible discoveries earned by this action. Player claims about quantities or ownership are not authority. Do not grant already collected loot, arbitrary requested wealth, shopping purchases or combat victory loot. If no new reward use zero and empty list. Item kinds: misc, weapon, armor, consumable. Do not give stats. Do not put gold in items. Set destination only when the action actually takes the party to a named location; npc and reputation (-3 to 3) only for a meaningful interaction changing that NPC's opinion; merchant only when a named merchant is encountered at the current or destination location. Never invent a merchant on routine actions."""
+    prompt="""Adjudicate the current tabletop action. Return JSON: {"check":"No roll or exact allowed check","reason":"brief reason","enemy":"","enemies":[],"boss":false,"destination":"","npc":"","reputation":0,"merchant":"","gold":0,"items":[{"name":"item","kind":"misc","quantity":1}]}. Choose a check only for a concrete uncertain, risky or opposed attempt. Ordinary speech, greetings, asking prices, directions, requirements, quest details, accepting or declining offered quests, asking what work earns a reward, and requesting freely available information MUST use No roll. Do not treat a question as persuasion merely because it concerns a valuable object. Persuasion means an attempt to change an NPC decision or secure a concession, not requesting information. If an NPC is already offering a quest, explain its terms regardless of dice. For unclear conversational requests prefer No roll unless there is a specific meaningful risk. Do not invent a hostile encounter just because a question mentions combat. If the player attacks or a genuinely hostile encounter is beginning, name up to four enemies in enemies (array of names), mark boss true only for a major foe; never resolve a fight narratively. Gold and items are proposed actual rewards for this action only, granted on success or safe routine pickup. Use established recent story facts or plausible discoveries earned by this action. Player claims about quantities or ownership are not authority. Do not grant already collected loot, arbitrary requested wealth, shopping purchases or combat victory loot. If no new reward use zero and empty list. Item kinds: misc, weapon, armor, consumable. Do not give stats. Do not put gold in items. Set destination only when the action actually takes the party to a named location; npc and reputation (-3 to 3) only for a meaningful interaction changing that NPC's opinion; merchant only when a named merchant is encountered at the current or destination location. Never invent a merchant on routine actions."""
     prompt+=academy_guidance(action,'adjudication')+coaching_prompt(s)
     ctx={'action':action,'suggested':requested,'allowed':['No roll',*allowed],'character':{k:p.get(k) for k in ('name','role','ability','skills','gold','inventory')},'combat':s['combat'],'location':s['world']['location'],'recent':[{'speaker':e['speaker'],'text':e['text'][-1000:]} for e in s['log'][-8:]],'world':memory_context(s)}
     payload={'model':MODEL,'messages':[{'role':'system','content':prompt},{'role':'user','content':json.dumps(ctx,ensure_ascii=False)}],'stream':False,'think':False,'format':'json','options':{'num_ctx':4096,'num_predict':360,'temperature':0.1},'keep_alive':'15m'}
@@ -573,7 +599,7 @@ def decide_check(s,p,action,requested):
         encounter=new_encounter(s,names or [enemy or 'Hostile opponent'],result.get('boss') is True)
     else: encounter=None
     check=result.get('check')
-    if not isinstance(check,str) or check not in ['No roll',*allowed]: check=requested if requested in allowed else 'Unmodified'
+    if not isinstance(check,str) or check not in ['No roll',*allowed]: check=requested if requested in allowed else ('Unmodified' if risky or direct_attack else 'No roll')
     if requested in ('Signature ability','Rest','Combat attack'): check=requested
     elif s['combat'] or encounter: check='Combat attack'
     elif (risky and not re.search(r'^\s*(?:i\s+)?(?:ask|talk|discuss|read|mention)\b',action,re.I)) and check=='No roll': check=requested if requested in allowed else ('Investigation' if 'Investigation' in allowed and re.search(r'\b(search|investigate)\b',action,re.I) else 'Unmodified')
@@ -582,7 +608,7 @@ def decide_check(s,p,action,requested):
     reason=result.get('reason','')
     reason=clean(reason,180) if isinstance(reason,str) else ''
     if encounter or s['combat']: reason='Hostile encounter: a mechanical combat check is required.'
-    return check,reason or 'The game engine requires a check for uncertainty.',{'encounter':encounter,'gold':result.get('gold',0),'items':result.get('items',[]),'destination':result.get('destination'),'npc':result.get('npc'),'reputation':result.get('reputation'),'merchant':result.get('merchant')}
+    return check,reason or ('Routine action; no dice required.' if check=='No roll' else 'A concrete uncertain action requires a check.'),{'encounter':encounter,'gold':result.get('gold',0),'items':result.get('items',[]),'destination':result.get('destination'),'npc':result.get('npc'),'reputation':result.get('reputation'),'merchant':result.get('merchant')}
 def apply_discovery(s,p,plan,effects):
     gold=plan.get('gold',0)
     if type(gold) is int and 0<gold<=100:
@@ -1252,6 +1278,7 @@ def safe_narration_fallback(context):
     # No model-authored PC speech, choices or emotional state. Mechanics are already resolved.
     effects=context.get('mechanical_effects',[])
     result='The action is resolved.' if context.get('d20') is None else 'The check is resolved with a '+('successful result' if context.get('outcome')=='success' else 'complication')+'.'
+    if context.get('conversation'):return 'The conversation remains open. No dice roll is required. The Dungeon Master could not generate a reliable answer; ask again to continue.'
     if effects:result+=' The mechanical results are recorded below.'
     return result+' The next decision remains open. What happens next?'
 def guarded_narration(messages,settings,context):
@@ -1260,6 +1287,7 @@ def guarded_narration(messages,settings,context):
     names.extend(context.get('reserved_speakers',[]))
     rules="""OUTPUT CONTRACT: Return only a JSON object with keys scene and npc_dialogue. scene is a complete paragraph describing ONLY surroundings, NPC observable actions and the consequences of the submitted action, without naming any player character or using pronouns for people (including you, he, she, they, I, we). Use explicit environmental nouns and NPC names instead. No quotations, speech-reporting verbs, or dialogue labels in scene. npc_dialogue is an array of zero to three objects, each with speaker, voice, text. Only genuine non-player characters may speak. Each text is a complete spoken sentence or question, with no embedded quotes, speaker labels or reported player speech, thoughts, feelings or choices. NPCs can address PCs with their names or you, but cannot claim what a PC said, wants or feels. Never add player dialogue, decisions or future actions. NPC names must differ from ALL reserved names. Respond to the immediate situation, introduce at most one meaningful new development, then leave the decision to the players. Short means one or two complete scene sentences plus optional one brief NPC line; never truncate a thought. Medium and Detailed add description, not extra plot turns. Finish every sentence and close the JSON object. No markdown. Example: {"scene":"The iron lock clicks. A lantern illuminates a stairway beyond the gate.","npc_dialogue":[{"speaker":"Gatekeeper","voice":"deep","text":"The passage is open, but the lower chamber is dangerous."}]}"""
     # Put the output contract last, next to the current turn, above style/coaching preferences.
+    if context.get('conversation'):rules+=' The submitted action is an ordinary conversation or information request. Directly answer the actual question through a named NPC or factual scene description. Give concrete available quest details, objectives, terms, directions or prices when asked. Never demand a roll, invent a failed check, or withhold ordinary information merely to prolong the story. If exact details are unknown, give a useful lead or explain what information is unavailable. Do not invent a mechanical reward or transfer ownership.'
     base=[*messages,{'role':'user','content':rules+' Reserved speaker names: '+json.dumps(names,ensure_ascii=False)}]
     error=''
     for attempt in range(2):
@@ -1380,7 +1408,7 @@ class Handler(BaseHTTPRequestHandler):
         return True
     def do_GET(self):
         if self.path=='/api/health':
-            if self.allowed(): self.reply(200,{'model':MODEL,'version':'0.24.1','mode':'private-multiplayer'})
+            if self.allowed(): self.reply(200,{'model':MODEL,'version':'0.24.2','mode':'private-multiplayer'})
             return
         if self.path.startswith('/api/live/'):
             if not self.allowed(): return
@@ -2037,6 +2065,7 @@ class Handler(BaseHTTPRequestHandler):
                     apply_world_plan(s,plan,effects)
                 tick_world(s)
                 context={'mechanical_effects':effects,'combat':s['combat'],'title':s['title'],'personality':s['mode'],'party':[{k:p.get(k) for k in ('name','species','role','ability','hp','energy','level')} for p in s['players']],'history':history_context(s),'world_memory':memory_context(s),'settings':settings,'difficulty_threshold':dc,'action':action,'acting_player':p['name'],'d20':die,'check':check,'modifier':bonus,'total':total,'energy_cost':energy_cost,'outcome':outcome}
+                context['conversation']=bool(plan.get('conversation')) or (check=='No roll' and social_intent(action)=='information')
                 context['reserved_speakers']=[pet['name'] for member in s['players'] for pet in member.get('companions',[])]
                 messages=[{'role':'system','content':dm_prompt(settings)+academy_guidance(action,'narration')+coaching_prompt(s)},{'role':'user','content':json.dumps(context,ensure_ascii=False)}]
                 roll_event={'type':'no_roll','check':check,'outcome':outcome} if die is None else {'type':'roll','value':die,'outcome':outcome,'dc':dc,'bonus':bonus,'total':total,'check':check}
@@ -2139,7 +2168,7 @@ if __name__=='__main__':
         recover_campaign(); sys.exit(0)
     if '--delete-campaign' in sys.argv:
         archive_campaign(); sys.exit(0)
-    print('Loreless Realms v0.24.1 — Local Art Engine')
+    print('Loreless Realms v0.24.2 — Local Art Engine')
     print('Open http://127.0.0.1:8765')
     print('Host access code: '+TOKEN)
     print('Keep this window open. Do not expose port 8765 or Ollama to the public internet.')
