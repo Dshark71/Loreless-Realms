@@ -83,6 +83,10 @@ SKILLS={'Athletics':'strength','Acrobatics':'dexterity','Stealth':'dexterity','E
 DEFAULT_STATS=dict(zip(ATTRIBUTES,(15,14,13,12,10,8)))
 PATHS={'Warrior':{'attribute':'strength','ability':'Power strike','effect':'damage'},'Mage':{'attribute':'intelligence','ability':'Flame bolt','effect':'burning'},'Rogue':{'attribute':'dexterity','ability':'Venom strike','effect':'poisoned'},'Guardian':{'attribute':'constitution','ability':'Frost ward','effect':'frozen'},'Healer':{'attribute':'wisdom','ability':'Mending light','effect':'heal'},'Bard':{'attribute':'charisma','ability':'Inspiring song','effect':'energy'}}
 TALENTS={'Might':{'level':2,'requires':None},'Greater might':{'level':4,'requires':'Might'},'Resilience':{'level':2,'requires':None},'Greater resilience':{'level':4,'requires':'Resilience'},'Focus':{'level':2,'requires':None},'Greater focus':{'level':4,'requires':'Focus'},'Companion bond':{'level':3,'requires':None}}
+SPECIALIZATIONS={"Berserker":{"path":"Warrior","ability":"Raging cleave","effect":"sweep","attribute":"strength","passive":"Low health: +2 basic attack damage"},"Vanguard":{"path":"Warrior","ability":"Shield rally","effect":"guard","attribute":"strength","passive":"Reduce incoming damage by 1"},"Pyromancer":{"path":"Mage","ability":"Inferno","effect":"fire","attribute":"intelligence","passive":"+2 fire spell damage"},"Stormcaller":{"path":"Mage","ability":"Chain lightning","effect":"lightning","attribute":"intelligence","passive":"+2 initiative"},"Assassin":{"path":"Rogue","ability":"Venom execution","effect":"poison","attribute":"dexterity","passive":"+2 damage against enemies at half health"},"Shadowdancer":{"path":"Rogue","ability":"Shadow veil","effect":"guard","attribute":"dexterity","passive":"+1 enemy attack DC against you"},"Sentinel":{"path":"Guardian","ability":"Bastion","effect":"guard","attribute":"constitution","passive":"Reduce incoming damage by 1"},"Frostwarden":{"path":"Guardian","ability":"Glacial prison","effect":"frost","attribute":"constitution","passive":"+2 frost spell damage"},"Lifebinder":{"path":"Healer","ability":"Renewal","effect":"heal_all","attribute":"wisdom","passive":"+3 healing from path ability"},"Templar":{"path":"Healer","ability":"Radiant judgment","effect":"arcane","attribute":"wisdom","passive":"+2 arcane spell damage"},"Skald":{"path":"Bard","ability":"War anthem","effect":"prepare_all","attribute":"charisma","passive":"+1 signature ability check"},"Virtuoso":{"path":"Bard","ability":"Resonance","effect":"energy_all","attribute":"charisma","passive":"+2 energy restored by path ability"}}
+TALENTS.update({'Fleet footed':{'level':2,'requires':None,'description':'+2 initiative'},'Vitality':{'level':3,'requires':'Resilience','description':'+6 maximum HP'},'Precision':{'level':3,'requires':'Might','description':'+1 basic attack check'},'Spellcraft':{'level':4,'requires':'Focus','description':'+2 offensive spell damage'},'Iron will':{'level':5,'requires':'Greater resilience','description':'+1 enemy attack DC against you'},'Second wind':{'level':5,'requires':'Greater focus','description':'Restore 2 energy after victory'},'Master of arms':{'level':6,'requires':'Precision','description':'+2 basic attack damage'}})
+def mastery(p):
+    return SPECIALIZATIONS.get(p.get('specialization',''),{})
 def character_defaults(p):
     p.setdefault('attributes',dict(DEFAULT_STATS))
     p.setdefault('skills',[])
@@ -94,6 +98,8 @@ def character_defaults(p):
     p.setdefault('max_energy',max(10,p.get('energy',10)))
     p.setdefault('portrait','')
     p.setdefault('path','');p.setdefault('talents',[]);p.setdefault('attribute_points',max(0,p['level']-1));p.setdefault('talent_points',max(0,p['level']-1));p.setdefault('companion','');p.setdefault('custom_spell','');p.setdefault('custom_effect','burning')
+    p.setdefault('specialization','');p.setdefault('secondary_path','');p.setdefault('spellbook',[])
+    if p.get('custom_spell') and not p['spellbook']:p['spellbook']=[{'name':p['custom_spell'],'effect':p['custom_effect']}]
     return p
 def modifier(score): return (score-10)//2
 def character_sheet(d):
@@ -189,7 +195,7 @@ def combat_initiative(s):
     if not c:return []
     rolls=c.setdefault('initiative',{})
     for i in eligible_players(s):
-        if str(i) not in rolls:rolls[str(i)]=secrets.randbelow(20)+1+modifier(s['players'][i]['attributes']['dexterity'])
+        if str(i) not in rolls:rolls[str(i)]=secrets.randbelow(20)+1+modifier(s['players'][i]['attributes']['dexterity'])+2*int('Fleet footed' in s['players'][i]['talents'])+2*int(s['players'][i].get('specialization')=='Stormcaller')
     return sorted(eligible_players(s),key=lambda i:(-rolls[str(i)],i))
 def normalize_combat(c):
     if c and 'enemies' not in c:
@@ -208,7 +214,7 @@ def new_encounter(s,names,boss=False):
     for i,name in enumerate(names[:4]):
         elite=boss and i==0
         enemies.append({'id':str(i),'name':name,'hp':hp*(2 if elite else 1),'max_hp':hp*(2 if elite else 1),'attack':attack+(2 if elite else 0),'reward':reward*(2 if elite else 1),'boss':elite,'ability':'Devastating strike' if elite else 'Heavy strike'})
-    return normalize_combat({'enemies':enemies,'initiative':{str(i):secrets.randbelow(20)+1+modifier(s['players'][i]['attributes']['dexterity']) for i in eligible_players(s)}})
+    return normalize_combat({'enemies':enemies,'initiative':{str(i):secrets.randbelow(20)+1+modifier(s['players'][i]['attributes']['dexterity'])+2*int('Fleet footed' in s['players'][i]['talents'])+2*int(s['players'][i].get('specialization')=='Stormcaller') for i in eligible_players(s)}})
 def award_xp(p,amount,effects):
     old=p['level']; p['xp']+=amount; p['level']=1+p['xp']//100
     if p['level']>old:
@@ -222,6 +228,7 @@ def finish_encounter(s,combat,effects):
     for pos,i in enumerate(participants):
         member=s['players'][i];gold=share+(pos<remainder)
         member['gold']+=gold;award_xp(member,20,effects)
+        if 'Second wind' in member['talents']:member['energy']=min(member['max_energy'],member['energy']+2)
         loot=generate_loot(s,combat['name']);member['items'][loot]=member['items'].get(loot,0)+1;sync_inventory(member)
         effects.append(member['name']+' receives '+str(gold)+' GP and '+loot+'.')
     effects.append('Encounter won: party rewards distributed.');s['combat']=None
@@ -254,13 +261,14 @@ def combat_round(s,index,effects):
         if special:effects.append(enemy['name']+' unleashes a sweeping area attack!')
         for target in targets:
             p=s['players'][target];roll=secrets.randbelow(20)+1;armor=catalog(s).get(p['equipment'].get('armor'),{})
-            dc=10+armor.get('guard',0)+(4 if target in c['defending'] else 0)
+            dc=10+armor.get('guard',0)+(4 if target in c['defending'] else 0)+int('Iron will' in p['talents'])+int(p['specialization']=='Shadowdancer')
             if roll==1 or (roll!=20 and roll<dc):
                 effects.append(enemy['name']+' misses '+p['name']+' (D20 '+str(roll)+').');continue
             power=enemy['attack']+(1 if enemy['boss'] and enemy['hp']*2<=enemy['max_hp'] else 0)
             damage=max(1,power*(2 if roll==20 else 1)-armor.get('guard',0))
             if special:damage=max(1,damage*3//4)
             damage=max(1,damage-(1 if p['path']=='Guardian' else 0)-(1 if 'Resilience' in p['talents'] else 0)-(1 if 'Greater resilience' in p['talents'] else 0))
+            damage=max(1,damage-int(p['specialization'] in ('Vanguard','Sentinel')))
             if target in c['defending']:damage=max(1,damage//2)
             p['hp']=max(0,p['hp']-damage)
             effects.append(enemy['name']+(' sweeps ' if special else ' attacks ')+p['name']+' for '+str(damage)+' damage (D20 '+str(roll)+').')
@@ -315,6 +323,10 @@ def decide_check(s,p,action,requested):
     if p['energy']<p['max_energy']: allowed.append('Rest')
     if s['combat']: allowed.extend(['Combat attack','Defend','Flee'])
     weapon=catalog(s).get(p['equipment'].get('weapon'),{})
+    if requested in ('Mastery ability','Secondary ability'):
+        spec=mastery(p) if requested=='Mastery ability' else PATHS.get(p['secondary_path'],{})
+        if not s['combat'] or not spec or p['energy']<(4 if requested=='Mastery ability' else 3):raise ValueError('Unlock ability and have enough energy')
+        return requested,'Advanced class ability requires a combat check.',{}
     if requested in ('Taunt','Expose weakness','Sweep attack','Prepare'):
         if not s['combat']:raise ValueError('No active encounter')
         if requested=='Sweep attack' and p['energy']<2:raise ValueError('Sweep attack costs 2 energy')
@@ -501,12 +513,12 @@ def normalize(s):
     s.setdefault('revision',s.get('turn',0))
     if s['combat'] and not s['combat']['initiative']:
         # Preserve legacy active player on first migrated round; deterministic until saved.
-        s['combat']['initiative']={str(i):20-i+modifier(s['players'][i]['attributes']['dexterity']) for i in eligible_players(s)}
+        s['combat']['initiative']={str(i):20-i+modifier(s['players'][i]['attributes']['dexterity'])+2*int('Fleet footed' in s['players'][i]['talents'])+2*int(s['players'][i].get('specialization')=='Stormcaller') for i in eligible_players(s)}
     return s
 def public(s,pid):
     result=dict(s)
     result['trade_offers']=[{k:v for k,v in o.items() if not k.endswith('_owner')} for o in s['trade_offers'] if pid in (o['seller_owner'],o['buyer_owner'])]
-    result['paths']=PATHS;result['talent_catalog']=TALENTS
+    result['paths']=PATHS;result['talent_catalog']=TALENTS;result['specializations']=SPECIALIZATIONS
     result['test_mode']=test_mode(s)
     result['active_player']=turn_info(s) if s['phase']=='active' else None
     result['initiative_order']=combat_initiative(s) if s.get('combat') else []
@@ -867,7 +879,7 @@ class Handler(BaseHTTPRequestHandler):
         return True
     def do_GET(self):
         if self.path=='/api/health':
-            if self.allowed(): self.reply(200,{'model':MODEL,'version':'0.19.0','mode':'private-multiplayer'})
+            if self.allowed(): self.reply(200,{'model':MODEL,'version':'0.20.0','mode':'private-multiplayer'})
             return
         if self.path.startswith('/api/live/'):
             if not self.allowed(): return
@@ -1062,11 +1074,21 @@ class Handler(BaseHTTPRequestHandler):
                     p=s['players'][index]; op=d.get('op'); item=d.get('item','')
                     c=s['combat']; spec=catalog(s).get(item) if isinstance(item,str) else None
                     if live_snapshot(s['id']).get('phase')=='awaiting_roll':raise ValueError('Finish or pass the pending dice roll before changing inventory or character state')
-                    if op in ('choose_path','attribute','talent','companion','learn_spell'):
+                    if op in ('choose_path','attribute','talent','companion','learn_spell','specialize','multiclass','equip_spell'):
                         if c or live_snapshot(s['id']).get('phase')=='awaiting_roll':raise ValueError('Develop characters outside combat')
                         if op=='choose_path':
                             if p['path'] or item not in PATHS:raise ValueError('Choose one permanent path')
                             p['path']=item;message=p['name']+' chooses the '+item+' path.'
+                        elif op=='specialize':
+                            if p['level']<3 or p['specialization'] or item not in SPECIALIZATIONS or SPECIALIZATIONS[item]['path']!=p['path']:raise ValueError('Choose one specialization for your path at level 3')
+                            p['specialization']=item;message=p['name']+' becomes '+item+'.'
+                        elif op=='multiclass':
+                            if p['level']<5 or not p['path'] or p['secondary_path'] or item not in PATHS or item==p['path']:raise ValueError('Choose a different secondary path at level 5')
+                            p['secondary_path']=item;message=p['name']+' studies '+item+'.'
+                        elif op=='equip_spell':
+                            spell=next((x for x in p['spellbook'] if x['name']==item),None)
+                            if not spell:raise ValueError('Unknown learned spell')
+                            p['custom_spell']=spell['name'];p['custom_effect']=spell['effect'];message=p['name']+' prepares '+item+'.'
                         elif op=='attribute':
                             if item not in ATTRIBUTES or p['attribute_points']<1 or p['attributes'][item]>=20:raise ValueError('No available point or attribute is at 20')
                             p['attribute_points']-=1;p['attributes'][item]+=1;message=p['name']+' increases '+item+'.'
@@ -1075,6 +1097,7 @@ class Handler(BaseHTTPRequestHandler):
                             if not talent or item in p['talents'] or p['talent_points']<1 or p['level']<talent['level'] or (talent['requires'] and talent['requires'] not in p['talents']):raise ValueError('Talent requirements not met')
                             p['talents'].append(item);p['talent_points']-=1
                             if item in ('Focus','Greater focus'):p['max_energy']+=2;p['energy']+=2
+                            if item=='Vitality':p['max_hp']+=6;p['hp']+=6
                             message=p['name']+' unlocks '+item+'.'
                         elif op=='companion':
                             if 'Companion bond' not in p['talents']:raise ValueError('Unlock Companion bond first')
@@ -1082,9 +1105,19 @@ class Handler(BaseHTTPRequestHandler):
                         else:
                             if p['level']<2 or not p['path']:raise ValueError('Reach level 2 and choose a path')
                             effect=d.get('effect')
-                            if effect not in ('burning','poisoned','frozen'):raise ValueError('Choose a supported spell effect')
+                            allowed_effects=('burning','poisoned','frozen')+ (('lightning','arcane','heal','guard') if p['level']>=4 else ())
+                            if effect not in allowed_effects:raise ValueError('Choose a supported spell effect for your level')
                             name=clean(item,60)
                             if not name:raise ValueError('Name your spell')
+                            book=p['spellbook'];capacity=1 if p['level']<3 else 2 if p['level']<5 else 3 if p['level']<7 else 4
+                            existing=next((x for x in book if x['name']==name),None)
+                            if existing:existing['effect']=effect
+                            elif len(book)<capacity:book.append({'name':name,'effect':effect})
+                            else:
+                                replace_name=d.get('replace')
+                                slot=next((i for i,x in enumerate(book) if x['name']==replace_name),None)
+                                if slot is None:raise ValueError('Spellbook full; choose a spell to replace')
+                                book[slot]={'name':name,'effect':effect}
                             p['custom_spell']=name;p['custom_effect']=effect;message=p['name']+' learns '+name+'.'
                     elif op=='travel':
                         if c or live_snapshot(s['id']).get('phase')=='awaiting_roll':raise ValueError('Finish combat or pending roll first')
@@ -1341,7 +1374,12 @@ class Handler(BaseHTTPRequestHandler):
                 if not s['combat'] and plan.get('encounter'):
                     s['combat']=dict(plan['encounter']); effects.append('Combat begins: '+s['combat']['name']+'.')
                 combat=normalize_combat(s['combat'])
-                if check in ('Taunt','Expose weakness','Sweep attack','Prepare'):
+                if check in ('Mastery ability','Secondary ability'):
+                    spec=mastery(p) if check=='Mastery ability' else PATHS.get(p['secondary_path'],{})
+                    energy_cost=4 if check=='Mastery ability' else 3
+                    if not combat or not spec or p['energy']<energy_cost:raise ValueError('Advanced ability unavailable')
+                    bonus=modifier(p['attributes'][spec['attribute']])+2
+                elif check in ('Taunt','Expose weakness','Sweep attack','Prepare'):
                     if not combat:raise ValueError('No active encounter')
                     stat={'Taunt':'charisma','Expose weakness':'wisdom','Sweep attack':'strength','Prepare':'dexterity'}[check]
                     bonus=modifier(p['attributes'][stat]);energy_cost=2 if check=='Sweep attack' else 0
@@ -1375,15 +1413,48 @@ class Handler(BaseHTTPRequestHandler):
                     # A brief breather is a mechanical energy recovery, not healing or a combat action.
                     if p['energy']>=p['max_energy']: raise ValueError('Energy already full')
                 elif check not in ('Unmodified','No roll'): raise ValueError('Invalid check')
-                if combat and check in ('Combat attack','Signature ability','Item power','Path ability','Custom spell','Sweep attack') and combat['prepared'].pop(str(index),False):
+                if combat and check in ('Combat attack','Signature ability','Item power','Path ability','Custom spell','Sweep attack','Mastery ability','Secondary ability') and combat['prepared'].pop(str(index),False):
                     bonus+=3;effects.append(p['name']+' uses prepared attack (+3).')
+                if check=='Combat attack' and 'Precision' in p['talents']:bonus+=1
+                if check=='Signature ability' and p['specialization']=='Skald':bonus+=1
                 total=None if die is None else die+bonus
                 outcome='routine' if die is None else ('success' if total>=dc else 'complication')
                 if combat:
                     if die==20: outcome='success'
                     elif die==1: outcome='complication'
                     if index not in combat['participants']: combat['participants'].append(index)
-                    if check=='Taunt':
+                    if check in ('Mastery ability','Secondary ability') or (check=='Custom spell' and p['custom_effect'] in ('lightning','arcane','heal','guard')):
+                        if outcome=='success':
+                            spec=mastery(p) if check=='Mastery ability' else PATHS[p['secondary_path']] if check=='Secondary ability' else {'effect':p['custom_effect'],'ability':p['custom_spell'],'attribute':PATHS[p['path']]['attribute']}
+                            effect=spec['effect'];effects.append(p['name']+' uses '+spec['ability']+'.')
+                            allies=eligible_players(s)
+                            ally_index=plan.get('ally')
+                            ally=s['players'][ally_index] if type(ally_index) is int and 0<=ally_index<len(s['players']) and str(ally_index) in s['owners'] else p
+                            if effect=='heal':ally['hp']=min(ally['max_hp'],ally['hp']+8)
+                            elif effect=='energy':ally['energy']=min(ally['max_energy'],ally['energy']+4)
+                            elif effect in ('heal_all','energy_all','guard','prepare_all'):
+                                for i in allies:
+                                    member=s['players'][i]
+                                    if effect=='heal_all':member['hp']=min(member['max_hp'],member['hp']+6)
+                                    elif effect=='energy_all':member['energy']=min(member['max_energy'],member['energy']+3)
+                                    elif effect=='guard':combat['defending'].append(i)
+                                    else:combat['prepared'][str(i)]=True
+                            else:
+                                living=[e for e in combat['enemies'] if e['hp']>0]
+                                target=next((e for e in living if e['id']==plan.get('target')),living[0] if living else None)
+                                targets=living if effect in ('sweep','lightning') else [target] if target else []
+                                for e in targets:
+                                    element={'fire':'Fire','burning':'Fire','frost':'Frost','frozen':'Frost','poison':'Poison','poisoned':'Poison','arcane':'Arcane','lightning':'Lightning'}.get(effect,'Physical')
+                                    damage=(4 if len(targets)>1 else 8)+max(0,modifier(p['attributes'][spec['attribute']]))
+                                    damage+=2*int('Spellcraft' in p['talents'] and element!='Physical')
+                                    damage+=2*int((p['specialization'],element) in (('Pyromancer','Fire'),('Frostwarden','Frost'),('Templar','Arcane')))
+                                    damage+=2*int(p['specialization']=='Assassin' and e['hp']*2<=e['max_hp'])
+                                    damage=affinity_damage(e,damage,element,effects)*(2 if die==20 else 1)
+                                    if e['id'] in combat['exposed']:damage+=3;combat['exposed'].remove(e['id'])
+                                    e['hp']=max(0,e['hp']-damage);effects.append(e['name']+' takes '+str(damage)+' '+element+' damage.')
+                                    status={'fire':'burning','burning':'burning','frost':'frozen','frozen':'frozen','poison':'poisoned','poisoned':'poisoned'}.get(effect)
+                                    if status:e['statuses'][status]=1 if status=='frozen' else 2
+                    elif check=='Taunt':
                         if outcome=='success':combat['taunts'].append(index);combat['defending'].append(index);effects.append(p['name']+' draws enemy attacks and braces.')
                     elif check=='Prepare':
                         if outcome=='success':combat['prepared'][str(index)]=True;effects.append(p['name']+' prepares the next offensive check (+3).')
@@ -1404,8 +1475,8 @@ class Handler(BaseHTTPRequestHandler):
                             effects.append('The party retreats without rewards.');s['combat']=None
                     elif check in ('Path ability','Custom spell') and outcome=='success' and check=='Path ability' and PATHS[p['path']]['effect'] in ('heal','energy'):
                         ally_index=plan.get('ally');ally=s['players'][ally_index] if type(ally_index) is int and 0<=ally_index<len(s['players']) and str(ally_index) in s['owners'] else p
-                        if PATHS[p['path']]['effect']=='heal':ally['hp']=min(ally['max_hp'],ally['hp']+8);effects.append(p['name']+' uses Mending light on '+ally['name']+'.')
-                        else:ally['energy']=min(ally['max_energy'],ally['energy']+4);effects.append(p['name']+' inspires '+ally['name']+'.')
+                        if PATHS[p['path']]['effect']=='heal':ally['hp']=min(ally['max_hp'],ally['hp']+8+3*int(p['specialization']=='Lifebinder'));effects.append(p['name']+' uses Mending light on '+ally['name']+'.')
+                        else:ally['energy']=min(ally['max_energy'],ally['energy']+4+2*int(p['specialization']=='Virtuoso'));effects.append(p['name']+' inspires '+ally['name']+'.')
                     elif check in ('Combat attack','Signature ability','Item power','Path ability','Custom spell'):
                         living=[e for e in combat['enemies'] if e['hp']>0]
                         target=next((e for e in living if e['id']==plan.get('target')),living[0] if living else None)
@@ -1419,6 +1490,8 @@ class Handler(BaseHTTPRequestHandler):
                             damage+=int('Might' in p['talents'])+int('Greater might' in p['talents'])+int(p['path']=='Warrior' and check=='Combat attack')+int(bool(p['companion']))
                             if check=='Item power':damage+=weapon['power_damage'];effects.append(p['name']+' activates '+weapon['power']+'.')
                             element='Physical' if check in ('Combat attack','Item power') else 'Arcane' if check=='Signature ability' else {'burning':'Fire','poisoned':'Poison','frozen':'Frost'}.get(effect,'Physical')
+                            damage+=2*int(check=='Combat attack' and 'Master of arms' in p['talents'])+2*int(check=='Combat attack' and p['specialization']=='Berserker' and p['hp']*2<=p['max_hp'])+2*int(p['specialization']=='Assassin' and target['hp']*2<=target['max_hp'])
+                            damage+=2*int('Spellcraft' in p['talents'] and element!='Physical')+2*int((p['specialization'],element) in (('Pyromancer','Fire'),('Frostwarden','Frost'),('Templar','Arcane')))
                             damage=affinity_damage(target,damage,element,effects)
                             if check in ('Combat attack','Item power') and weapon.get('element_damage',0):
                                 extra=affinity_damage(target,weapon['element_damage'],weapon.get('element',''),effects);damage+=extra;effects.append(weapon['element']+' enchantment adds '+str(extra)+' damage.')
@@ -1545,7 +1618,7 @@ if __name__=='__main__':
         recover_campaign(); sys.exit(0)
     if '--delete-campaign' in sys.argv:
         archive_campaign(); sys.exit(0)
-    print('Loreless Realms v0.19.0 — Local Art Engine')
+    print('Loreless Realms v0.20.0 — Local Art Engine')
     print('Open http://127.0.0.1:8765')
     print('Host access code: '+TOKEN)
     print('Keep this window open. Do not expose port 8765 or Ollama to the public internet.')
