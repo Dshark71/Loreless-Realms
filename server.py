@@ -1187,6 +1187,16 @@ def auto_art_worker():
 def clean(v,n=100):
     if not isinstance(v,str): raise ValueError('Expected text')
     return v.strip()[:n]
+def ollama(messages,settings):
+    body=json.dumps({'model':MODEL,'messages':messages,'stream':True,'think':False,'options':{'num_ctx':4096,'num_predict':{'Short':130,'Medium':220,'Detailed':360}[settings['length']],'temperature':0.2+settings['chaos']*0.045},'keep_alive':'15m'}).encode()
+    req=urllib.request.Request('http://127.0.0.1:11434/api/chat',data=body,headers={'Content-Type':'application/json'})
+    with urllib.request.urlopen(req,timeout=180) as response:
+        for line in response:
+            event=json.loads(line)
+            if event.get('error'): raise RuntimeError(event['error'])
+            if event.get('message',{}).get('content'): yield event['message']['content']
+            if event.get('done'): return
+        raise RuntimeError('Model stream ended unexpectedly')
 NARRATION_BUDGET={'Short':384,'Medium':576,'Detailed':896}
 VOICE_LABELS=('goblin','deep','soft','robotic','bright','neutral')
 def dm_model_json(messages,settings,budget):
